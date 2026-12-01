@@ -5244,8 +5244,17 @@ fn get_logs_dir() -> std::path::PathBuf {
     logs
 }
 
+fn is_allowed_local_host(h: &str) -> bool {
+    h == "127.0.0.1"
+        || h.starts_with("127.0.0.1:")
+        || h == "localhost"
+        || h.starts_with("localhost:")
+        || h == "[::1]"
+        || h.starts_with("[::1]:")
+}
+
 /// 로컬 HTTP 요청의 Host / Origin / Sec-Fetch-Site 헤더 검증 (DNS Rebinding 및 외부 웹페이지 교차 출처 요청 차단)
-fn verify_local_headers_only(req_headers: &str) -> bool {
+fn verify_local_headers_only(req_headers: &str, strict_api: bool) -> bool {
     let mut saw_host = false;
     for line in req_headers.lines().skip(1) {
         if line.trim().is_empty() {
@@ -5254,25 +5263,51 @@ fn verify_local_headers_only(req_headers: &str) -> bool {
         let lower = line.to_ascii_lowercase();
         if let Some(host) = lower.strip_prefix("host:") {
             let h = host.trim();
-            if !h.starts_with("127.0.0.1:") && h != "127.0.0.1" && !h.starts_with("localhost:") {
+            if !is_allowed_local_host(h) {
                 return false;
             }
             saw_host = true;
-        } else if let Some(origin) = lower.strip_prefix("origin:") {
-            let o = origin.trim();
-            if o != "null"
-                && !o.starts_with("http://127.0.0.1:")
-                && !o.starts_with("http://localhost:")
-            {
-                return false;
-            }
-        } else if let Some(sfs) = lower.strip_prefix("sec-fetch-site:") {
-            if sfs.trim() == "cross-site" {
-                return false;
+        } else if strict_api {
+            if let Some(origin) = lower.strip_prefix("origin:") {
+                let o = origin.trim();
+                if o != "null"
+                    && !o.starts_with("http://127.0.0.1:")
+                    && o != "http://127.0.0.1"
+                    && !o.starts_with("http://localhost:")
+                    && o != "http://localhost"
+                    && !o.starts_with("http://[::1]:")
+                {
+                    return false;
+                }
+            } else if let Some(sfs) = lower.strip_prefix("sec-fetch-site:") {
+                if sfs.trim() == "cross-site" {
+                    return false;
+                }
             }
         }
     }
-    saw_host
+    if strict_api {
+        saw_host
+    } else {
+        true
+    }
+}
+
+fn read_http_head(stream: &mut TcpStream, buf: &mut [u8]) -> usize {
+    let mut total = 0usize;
+    while total < buf.len() {
+        match stream.read(&mut buf[total..]) {
+            Ok(0) => break,
+            Ok(n) => {
+                total += n;
+                if buf[..total].windows(4).any(|w| w == b"\r\n\r\n") {
+                    break;
+                }
+            }
+            Err(_) => break,
+        }
+    }
+    total
 }
 
 fn extract_cookie_value(req_headers: &str, cookie_name: &str) -> Option<String> {
@@ -5296,7 +5331,7 @@ fn extract_cookie_value(req_headers: &str, cookie_name: &str) -> Option<String> 
 
 /// 로컬 HTTP API 요청의 세션 토큰(상수 시간 비교) 및 Origin/Host 검증
 fn verify_api_request(req_headers: &str, first_line: &str, expected_token: &str) -> bool {
-    if !verify_local_headers_only(req_headers) {
+    if !verify_local_headers_only(req_headers, true) {
         return false;
     }
     for line in req_headers.lines().skip(1) {
@@ -5334,22 +5369,22 @@ fn handle_client(
     let _ = stream.set_read_timeout(Some(Duration::from_secs(4)));
     let _ = stream.set_write_timeout(Some(Duration::from_secs(5)));
     let mut buf = [0u8; 8192];
-    let n = match stream.read(&mut buf) {
-        Ok(n) if n > 0 => n,
-        _ => return,
-    };
+    let n = read_http_head(&mut stream, &mut buf);
+    if n == 0 {
+        return;
+    }
 
     let req = String::from_utf8_lossy(&buf[..n]);
     let first_line = req.lines().next().unwrap_or("").to_string();
 
-    if !verify_local_headers_only(&req) {
+    // 모든 /api/* 엔드포인트(/api/avatar, /api/proc_icon 포함)에 대해 세션 토큰 및 출처 검증 강제
+    let is_api_call = first_line.contains(" /api/") && !first_line.starts_with("GET /api/icon.ico");
+    if !verify_local_headers_only(&req, is_api_call) {
         let resp = "HTTP/1.1 403 Forbidden\r\nX-Content-Type-Options: nosniff\r\nContent-Length: 9\r\nConnection: close\r\n\r\nForbidden";
         let _ = stream.write_all(resp.as_bytes());
         return;
     }
 
-    // 모든 /api/* 엔드포인트(/api/avatar, /api/proc_icon 포함)에 대해 세션 토큰 및 출처 검증 강제
-    let is_api_call = first_line.contains(" /api/") && !first_line.starts_with("GET /api/icon.ico");
     if is_api_call && !verify_api_request(&req, &first_line, session_token) {
         let resp = "HTTP/1.1 403 Forbidden\r\nX-Content-Type-Options: nosniff\r\nCross-Origin-Resource-Policy: same-origin\r\nContent-Length: 9\r\nConnection: close\r\n\r\nForbidden";
         let _ = stream.write_all(resp.as_bytes());

@@ -756,7 +756,7 @@ fn url_decode(s: &str) -> String {
 
 fn parse_query_str(request_line: &str, key: &str) -> Option<String> {
     let path = request_line.split_whitespace().nth(1)?;
-    let query = path.split('?').nth(1)?;
+    let query = path.split('?').nth(1)?.split('#').next()?;
     let prefix = format!("{key}=");
     for pair in query.split('&') {
         if let Some(val) = pair.strip_prefix(&prefix) {
@@ -1432,7 +1432,16 @@ fn now_secs() -> u64 {
 static ACTIVE_SETUP_WORKERS: AtomicUsize = AtomicUsize::new(0);
 const MAX_SETUP_HTTP_WORKERS: usize = 32;
 
-fn verify_setup_headers_only(req_headers: &str) -> bool {
+fn is_allowed_local_host(h: &str) -> bool {
+    h == "127.0.0.1"
+        || h.starts_with("127.0.0.1:")
+        || h == "localhost"
+        || h.starts_with("localhost:")
+        || h == "[::1]"
+        || h.starts_with("[::1]:")
+}
+
+fn verify_setup_headers_only(req_headers: &str, strict_api: bool) -> bool {
     let mut saw_host = false;
     for line in req_headers.lines().skip(1) {
         if line.trim().is_empty() {
@@ -1441,25 +1450,51 @@ fn verify_setup_headers_only(req_headers: &str) -> bool {
         let lower = line.to_ascii_lowercase();
         if let Some(host) = lower.strip_prefix("host:") {
             let h = host.trim();
-            if !h.starts_with("127.0.0.1:") && h != "127.0.0.1" && !h.starts_with("localhost:") {
+            if !is_allowed_local_host(h) {
                 return false;
             }
             saw_host = true;
-        } else if let Some(origin) = lower.strip_prefix("origin:") {
-            let o = origin.trim();
-            if o != "null"
-                && !o.starts_with("http://127.0.0.1:")
-                && !o.starts_with("http://localhost:")
-            {
-                return false;
-            }
-        } else if let Some(sfs) = lower.strip_prefix("sec-fetch-site:") {
-            if sfs.trim() == "cross-site" {
-                return false;
+        } else if strict_api {
+            if let Some(origin) = lower.strip_prefix("origin:") {
+                let o = origin.trim();
+                if o != "null"
+                    && !o.starts_with("http://127.0.0.1:")
+                    && o != "http://127.0.0.1"
+                    && !o.starts_with("http://localhost:")
+                    && o != "http://localhost"
+                    && !o.starts_with("http://[::1]:")
+                {
+                    return false;
+                }
+            } else if let Some(sfs) = lower.strip_prefix("sec-fetch-site:") {
+                if sfs.trim() == "cross-site" {
+                    return false;
+                }
             }
         }
     }
-    saw_host
+    if strict_api {
+        saw_host
+    } else {
+        true
+    }
+}
+
+fn read_http_head(stream: &mut TcpStream, buf: &mut [u8]) -> usize {
+    let mut total = 0usize;
+    while total < buf.len() {
+        match stream.read(&mut buf[total..]) {
+            Ok(0) => break,
+            Ok(n) => {
+                total += n;
+                if buf[..total].windows(4).any(|w| w == b"\r\n\r\n") {
+                    break;
+                }
+            }
+            Err(_) => break,
+        }
+    }
+    total
 }
 
 fn extract_setup_cookie(req_headers: &str, cookie_name: &str) -> Option<String> {
@@ -1480,7 +1515,7 @@ fn extract_setup_cookie(req_headers: &str, cookie_name: &str) -> Option<String> 
 }
 
 fn verify_setup_api_request(req_headers: &str, first_line: &str, expected_token: &str) -> bool {
-    if !verify_setup_headers_only(req_headers) {
+    if !verify_setup_headers_only(req_headers, true) {
         return false;
     }
     for line in req_headers.lines().skip(1) {
@@ -1518,9 +1553,7 @@ fn handle_client(
     let _ = stream.set_read_timeout(Some(Duration::from_secs(5)));
     let _ = stream.set_write_timeout(Some(Duration::from_secs(5)));
     let mut buf = [0u8; 8192];
-    let Ok(n) = stream.read(&mut buf) else {
-        return;
-    };
+    let n = read_http_head(&mut stream, &mut buf);
     if n == 0 {
         return;
     }
@@ -1528,13 +1561,13 @@ fn handle_client(
     let req = String::from_utf8_lossy(&buf[..n]);
     let first_line = req.lines().next().unwrap_or("");
 
-    if !verify_setup_headers_only(&req) {
+    let is_api = first_line.contains(" /api/");
+    if !verify_setup_headers_only(&req, is_api) {
         let resp = "HTTP/1.1 403 Forbidden\r\nX-Content-Type-Options: nosniff\r\nContent-Length: 9\r\nConnection: close\r\n\r\nForbidden";
         let _ = stream.write_all(resp.as_bytes());
         return;
     }
 
-    let is_api = first_line.contains(" /api/");
     if is_api && !verify_setup_api_request(&req, first_line, session_token) {
         let resp = "HTTP/1.1 403 Forbidden\r\nX-Content-Type-Options: nosniff\r\nCross-Origin-Resource-Policy: same-origin\r\nContent-Length: 9\r\nConnection: close\r\n\r\nForbidden";
         let _ = stream.write_all(resp.as_bytes());
