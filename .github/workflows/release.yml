@@ -147,15 +147,21 @@ jobs:
             release-assets/CoreFlow-macOS-universal.zip
             release-assets/SHA256SUMS.txt
           tag_name: ${{ github.ref_name }}
-          name: CoreFlow ${{ github.ref_name }} — 특정 PC 설치기/앱 실행 시 'Forbidden' 표시 오류 수정
+          name: CoreFlow ${{ github.ref_name }} — 광고차단기(AdGuard 등)·확장·프록시 간섭 차단 및 호환성 강화
           body: |
             ## 🚀 CoreFlow ${{ github.ref_name }} 릴리스 노트
 
-            CoreFlow ${{ github.ref_name }}는 **백신 웹 감시·VPN·로컬 프록시 또는 특정 브라우저 환경에서 `CoreFlow_Setup.exe` / `CoreFlow.exe` 실행 시 `Forbidden` 화면이 표시되던 호환성 버그**를 수정한 안정화 업데이트입니다.
+            CoreFlow ${{ github.ref_name }}는 **AdGuard·uBlock 등 광고차단 확장 프로그램 및 시스템 프록시 환경에서 설치기(`CoreFlow_Setup.exe`)와 메인 앱(`CoreFlow.exe`)이 간섭받지 않도록 브라우저 격리 옵션을 강화**한 업데이트입니다.
 
             ---
 
-            ### 🛠️ v1.0.16 호환성 및 로컬 HTTP 수신 버그 수정
+            ### 🛡️ v1.0.17 브라우저 확장·프록시 격리 및 광고차단기 호환성 강화
+            - **확장 프로그램·동기화·시스템 프록시 원천 차단**: `CoreFlow_Setup.exe` 및 `CoreFlow.exe`(Windows·macOS 공통)의 앱 창 실행 시 `--disable-extensions`, `--disable-component-extensions-with-background-pages`, `--disable-default-apps`, `--disable-sync`, `--no-proxy-server` 플래그를 적용해 AdGuard 확장, uBlock Origin, Dark Reader 및 시스템 HTTP 프록시가 로컬 UI에 개입하지 못하도록 격리했습니다.
+            - **AdGuard 데스크톱 WFP 필터 호환(v1.0.16 포함)**: 로컬 HTTP 서버의 `read_http_head` 완전 수신 및 초기 진입 검증 분리를 통해 커널 레벨 네트워크 필터가 TCP 패킷을 분할하더라도 `Forbidden` 없이 정상 실행됩니다.
+
+            ---
+
+            ### 🛠️ v1.0.16 호환성 및 로컬 HTTP 수신 버그 수정 (이전 버전 포함 내용)
             - **HTTP 헤더 완전 수신(`read_http_head`) 적용**: 백신(V3·카스퍼스키·아바스트 등), AdGuard, VPN/프록시가 로컬 루프백 HTTP 요청을 여러 TCP 패킷으로 분할 전달할 때 `Host` 헤더가 누락된 것으로 오판해 `403 Forbidden`을 반환하던 문제를 수정했습니다.
             - **초기 창 진입과 API 검증 분리**: 모든 `/api/*` 엔드포인트의 엄격한 CSRF·세션 토큰 보안은 그대로 유지하면서, 256비트 `auth` 토큰이 확인된 초기 HTML 진입 시 `Sec-Fetch-Site` 또는 `localhost`/`[::1]` 변형으로 인해 차단되지 않도록 개선했습니다.
 

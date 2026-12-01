@@ -6,7 +6,7 @@
 
 [![Language](https://img.shields.io/badge/Language-Rust-orange?logo=rust)](https://www.rust-lang.org/)
 [![Platform](https://img.shields.io/badge/Platform-Windows%20%7C%20macOS%20(Universal)-0078D6?logo=apple)](https://github.com/neverloselkb/coreFlow/releases)
-[![Version](https://img.shields.io/badge/Release-v1.0.16-blue?logo=github)](https://github.com/neverloselkb/coreFlow/releases)
+[![Version](https://img.shields.io/badge/Release-v1.0.17-blue?logo=github)](https://github.com/neverloselkb/coreFlow/releases)
 [![License](https://img.shields.io/badge/License-MIT-green)](#)
 
 </div>
@@ -83,6 +83,7 @@
 
 ## 📋 최근 주요 업데이트 내역 (Changelog)
 
+- **`v1.0.17`**: `CoreFlow_Setup` 및 `CoreFlow` 앱 창에 `--disable-extensions`, `--disable-component-extensions-with-background-pages`, `--disable-default-apps`, `--disable-sync`, `--no-proxy-server` 플래그를 적용해 AdGuard 등 광고차단 확장 및 시스템 프록시 간섭 차단
 - **`v1.0.16`**: 특정 백신 웹 감시·VPN·로컬 프록시 및 브라우저 환경에서 `CoreFlow_Setup.exe` / `CoreFlow.exe` 실행 시 TCP 헤더 분할 수신으로 `Forbidden`이 표시되던 버그 수정 (`read_http_head` 완전 수신 및 초기 진입/API 검증 분리)
 - **`v1.0.15`**: `NVIDIA GeForce Overlay DT`(`NVIDIA Overlay.exe`) 및 그래픽 드라이버·투명 오버레이 창(`WS_EX_TRANSPARENT` / `WS_EX_NOACTIVATE` / `WS_EX_TOOLWINDOW`) 게임 오탐 4중 차단 및 기존 오탐 플레이 기록 자동 정리
 - **`v1.0.14`**: 보안 전면 강화 — 설치/제거 관리자(`CoreFlow_Setup`) 로컬 서버 256비트 CSPRNG 토큰·`HttpOnly` 세션 쿠키·경로 안전 검증 적용, 메인 앱 256비트 CSPRNG 토큰·상수 시간 검증·Stored XSS(`</script>` 탈출) 차단·CSP 및 `/api/avatar`·`/api/proc_icon` 교차 출처 보호, Windows·macOS 공통 Fail-Closed SHA-256 자가 업데이트 검증 및 macOS 쉘 인젝션/Zip-Slip 차단
