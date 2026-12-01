@@ -147,15 +147,21 @@ jobs:
             release-assets/CoreFlow-macOS-universal.zip
             release-assets/SHA256SUMS.txt
           tag_name: ${{ github.ref_name }}
-          name: CoreFlow ${{ github.ref_name }} — NVIDIA GeForce Overlay DT 및 투명 오버레이 게임 오탐 원천 차단
+          name: CoreFlow ${{ github.ref_name }} — 특정 PC 설치기/앱 실행 시 'Forbidden' 표시 오류 수정
           body: |
             ## 🚀 CoreFlow ${{ github.ref_name }} 릴리스 노트
 
-            CoreFlow ${{ github.ref_name }}는 **NVIDIA App(`NVIDIA GeForce Overlay DT`) 및 그래픽 드라이버·서드파티 투명 오버레이가 게임 실행 중으로 오판되던 문제를 4중으로 원천 차단**하고 기존 오탐 플레이 기록을 자동 정리하는 업데이트입니다.
+            CoreFlow ${{ github.ref_name }}는 **백신 웹 감시·VPN·로컬 프록시 또는 특정 브라우저 환경에서 `CoreFlow_Setup.exe` / `CoreFlow.exe` 실행 시 `Forbidden` 화면이 표시되던 호환성 버그**를 수정한 안정화 업데이트입니다.
 
             ---
 
-            ### 🎯 v1.0.15 게임 감지 정확도 개선 (오버레이 오탐 원천 차단)
+            ### 🛠️ v1.0.16 호환성 및 로컬 HTTP 수신 버그 수정
+            - **HTTP 헤더 완전 수신(`read_http_head`) 적용**: 백신(V3·카스퍼스키·아바스트 등), AdGuard, VPN/프록시가 로컬 루프백 HTTP 요청을 여러 TCP 패킷으로 분할 전달할 때 `Host` 헤더가 누락된 것으로 오판해 `403 Forbidden`을 반환하던 문제를 수정했습니다.
+            - **초기 창 진입과 API 검증 분리**: 모든 `/api/*` 엔드포인트의 엄격한 CSRF·세션 토큰 보안은 그대로 유지하면서, 256비트 `auth` 토큰이 확인된 초기 HTML 진입 시 `Sec-Fetch-Site` 또는 `localhost`/`[::1]` 변형으로 인해 차단되지 않도록 개선했습니다.
+
+            ---
+
+            ### 🎯 v1.0.15 게임 감지 정확도 개선 (이전 버전 포함 내용)
             - **Win32 투명·오버레이 창 속성 구조적 필터링**: 포그라운드 창 조회 시 클릭 투과(`WS_EX_TRANSPARENT`), 비활성 HUD(`WS_EX_NOACTIVATE`), 보조 툴 창(`WS_EX_TOOLWINDOW`) 확장 스타일을 가진 창은 3D 렌더링 프레임이 감지되더라도 게임 후보에서 즉시 제외합니다.
             - **그래픽 드라이버 & 서드파티 오버레이 블랙리스트 확장**: 최신 NVIDIA App(`NVIDIA Overlay.exe`, `NVIDIA App.exe`, `"NVIDIA GeForce Overlay DT"`), AMD Adrenalin 오버레이, Intel Arc Control, Overwolf, RTSS, Wallpaper Engine 등 하드웨어 가속 비게임 프로세스·창 제목·설치 경로(`\NVIDIA Corporation\` 등)를 전면 차단했습니다.
             - **기존 오탐 플레이 로그 자동 정리**: 앱 시작 시 `game_play_log.tsv`에 이미 기록되어 있던 오버레이 오탐 내역을 자동으로 필터링하고 파일에서도 깨끗하게 정리합니다.
