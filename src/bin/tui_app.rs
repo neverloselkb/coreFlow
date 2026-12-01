@@ -4896,6 +4896,14 @@ fn launch_desktop_window(url: &str) {
                     .arg(format!("--user-data-dir={}", profile_dir.display()))
                     .arg(format!("--window-size={win_w},{win_h}"))
                     .arg("--new-window")
+                    .arg("--no-first-run")
+                    .arg("--no-default-browser-check")
+                    // 애드가드(AdGuard) 등 브라우저 확장/플러그인 및 시스템 프록시 개입 원천 차단
+                    .arg("--disable-extensions")
+                    .arg("--disable-component-extensions-with-background-pages")
+                    .arg("--disable-default-apps")
+                    .arg("--disable-sync")
+                    .arg("--no-proxy-server")
                     // 최소화/백그라운드 상태에서도 타이머·렌더러가 멈추지 않도록 절전(스로틀링) 비활성화
                     .arg("--disable-background-timer-throttling")
                     .arg("--disable-renderer-backgrounding")
@@ -4933,6 +4941,13 @@ fn launch_desktop_window(url: &str) {
                         &format!("--user-data-dir={}", profile_dir.display()),
                         &format!("--window-size={win_w},{win_h}"),
                         "--new-window",
+                        "--no-first-run",
+                        "--no-default-browser-check",
+                        "--disable-extensions",
+                        "--disable-component-extensions-with-background-pages",
+                        "--disable-default-apps",
+                        "--disable-sync",
+                        "--no-proxy-server",
                     ])
                     .spawn();
                 return;

@@ -1335,7 +1335,12 @@ fn launch_setup_window(url: &str) {
             .arg(format!("--user-data-dir={}", temp_profile.display()))
             .arg("--no-first-run")
             .arg("--no-default-browser-check")
+            // 애드가드(AdGuard) 등 브라우저 확장/플러그인 및 시스템 프록시 개입 원천 차단
             .arg("--disable-extensions")
+            .arg("--disable-component-extensions-with-background-pages")
+            .arg("--disable-default-apps")
+            .arg("--disable-sync")
+            .arg("--no-proxy-server")
             .creation_flags(CREATE_NO_WINDOW)
             .spawn();
     } else {
