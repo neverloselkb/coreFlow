@@ -1082,7 +1082,7 @@ fn check_github_update() -> String {
     #[cfg(target_os = "windows")]
     let target_ext = "coreflow_setup.exe";
     #[cfg(target_os = "macos")]
-    let target_ext = ".zip";
+    let target_ext = "macos-universal.zip";
     #[cfg(all(not(target_os = "windows"), not(target_os = "macos")))]
     let target_ext = ".tar.gz";
 

@@ -116,12 +116,13 @@
 최신 버전 바이너리는 **[GitHub Releases](https://github.com/neverloselkb/coreFlow/releases)** 페이지에서 바로 다운로드하실 수 있습니다.
 
 ### 🪟 Windows 사용자
-1. **`CoreFlow_Setup.exe`** 다운로드 후 실행 (권장 — `C:\Program Files\CoreFlow` 자동 설치, 바탕화면/시작 메뉴 바로가기 및 시작 프로그램 등록 지원)
-2. 또는 설치가 필요 없는 **`CoreFlow.exe`** 포터블 버전을 다운로드하여 원하는 폴더에서 바로 실행
+1. **`CoreFlow_Setup-Windows.zip`** (권장 — Edge 다운로드 경고 완화) 또는 **`CoreFlow_Setup.exe`** 다운로드 후 실행 (`C:\Program Files\CoreFlow` 자동 설치, 바탕화면/시작 메뉴 바로가기 및 시작 프로그램 등록 지원)
+2. 또는 설치가 필요 없는 **`CoreFlow-Windows-Portable.zip`** / **`CoreFlow.exe`** 포터블 버전을 다운로드하여 원하는 폴더에서 바로 실행
 3. 이후 새 버전이 출시되면 앱 상단의 **인앱 업데이트 버튼** 클릭 한 번으로 자동 업데이트됩니다.
 
-> 💡 **Windows SmartScreen 안내**:  
-> 최초 실행 시 *"Windows의 PC 보호"* 알림이 뜨면 **`[추가 정보]` → `[실행]`**을 누르시면 됩니다.
+> 💡 **Microsoft Edge / Windows SmartScreen 안내**:  
+> - Edge에서 *"일반적으로 다운로드되지 않습니다"* 경고가 뜨면 해당 항목의 **`⋯` → `[유지]` → `[자세히 보기]` → `[그래도 계속]`**을 누르시거나 **`.zip` 압축본**을 내려받아 실행해 주세요.  
+> - 최초 실행 시 *"Windows의 PC 보호"* 알림이 뜨면 **`[추가 정보]` → `[실행]`**을 누르시면 됩니다.
 
 ### 🍎 macOS 사용자
 1. **`CoreFlow-macOS-universal.zip`** 다운로드 후 압축 해제
