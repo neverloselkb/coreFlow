@@ -2295,65 +2295,81 @@ fn spawn_ping_monitor(
             // 1. 활성 게임이 실행 중인 경우 해당 게임의 접속 서버 IP 탐색 및 범용 계층 핑 측정
             if target_pid > 0 {
                 let endpoints = get_process_tcp_endpoints(target_pid);
-                // 중복 원격 IP를 제거하되, 동일 IP에 게임 전용 포트가 있으면 우선 유지하고
-                // 모든 고유 원격 서버(게임 포트 + 지역 API 서버)를 함께 계층 점수로 평가하여
-                // 해외 채팅/텔레메트리 서버가 지역 서버를 가리는 현상을 게임 종류와 무관하게 원천 차단
+                let has_live_game_port = endpoints.iter().any(|c| c.is_game_port);
+
+                // 중복 원격 IP를 제거하되, 현재 살아있는 게임 전용 포트(is_game_port) 연결이 있으면
+                // 이미 닫힌 이전 인스턴스(sticky_server)나 443 웹/CDN 소켓이 실제 해외/파티 게임 인스턴스를 가리지 않도록
+                // 살아있는 게임 전용 포트 후보를 우선 평가합니다.
                 let mut seen_ips = std::collections::HashSet::new();
-                let mut candidates: Vec<(std::net::Ipv4Addr, u16, bool)> = Vec::new();
+                let mut live_game_candidates: Vec<(std::net::Ipv4Addr, u16, bool)> = Vec::new();
+                let mut fallback_candidates: Vec<(std::net::Ipv4Addr, u16, bool)> = Vec::new();
                 for conn in &endpoints {
                     if seen_ips.insert(conn.remote_ip) {
-                        candidates.push((conn.remote_ip, conn.remote_port, conn.is_game_port));
-                        if candidates.len() >= 8 {
-                            break;
+                        if conn.is_game_port {
+                            if live_game_candidates.len() < 8 {
+                                live_game_candidates.push((conn.remote_ip, conn.remote_port, true));
+                            }
+                        } else if fallback_candidates.len() < 8 {
+                            fallback_candidates.push((conn.remote_ip, conn.remote_port, false));
                         }
                     }
                 }
-                if let Some((_, c_ip, c_port, c_is_game, _)) = sticky_server {
-                    if seen_ips.insert(c_ip) {
-                        candidates.push((c_ip, c_port, c_is_game));
+                // 살아있는 게임 전용 포트가 없을 때(로딩 전환·UDP 전용 게임 등)에만 직전 지역 서버 캐시(sticky_server)를 폴백 후보에 포함
+                if !has_live_game_port {
+                    if let Some((_, c_ip, c_port, c_is_game, _)) = sticky_server {
+                        if seen_ips.insert(c_ip) {
+                            fallback_candidates.push((c_ip, c_port, c_is_game));
+                        }
                     }
                 }
 
-                let mut best_score = -100000.0f64;
-                let mut best_conn: Option<(f64, String, bool, std::net::Ipv4Addr, u16, bool)> = None;
-
-                for (remote_ip, remote_port, is_game_port) in candidates {
-                    if let Some(rtt) = ping_remote_server(remote_ip, remote_port) {
-                        // 모든 온라인 게임 공통 다중 서버 계층 판별 알고리즘:
-                        // - 1티어 (초근접 국내/지역 서버, RTT < 65ms): 가중치 +2500
-                        // - 2티어 (아시아-태평양 근거리 서버, 65ms <= RTT < 115ms): 가중치 +1200
-                        // - 3티어 (해외 채팅/로비/인증 서버, RTT >= 115ms): 기본 점수 +100
-                        // - 추가 가중치: 동일 티어 내에서는 게임 전용 포트(+400)가 웹/CDN보다 항상 우선
-                        // - 차등 점수: RTT가 낮을수록 높은 점수 (-rtt)
-                        let tier_score = if rtt < 65.0 {
-                            2500.0
-                        } else if rtt < 115.0 {
-                            1200.0
-                        } else {
-                            100.0
-                        };
-                        let port_score = if is_game_port { 400.0 } else { 0.0 };
-                        let total_score = tier_score + port_score - rtt;
-
-                        if total_score > best_score {
-                            best_score = total_score;
-                            let stage = if rtt < 115.0 {
-                                if is_game_port {
-                                    "인게임 세션"
-                                } else {
-                                    "게임 서버"
-                                }
+                let eval_candidates = |list: &[(std::net::Ipv4Addr, u16, bool)]| {
+                    let mut best_score = -100000.0f64;
+                    let mut best_conn: Option<(f64, String, bool, std::net::Ipv4Addr, u16, bool)> = None;
+                    for &(remote_ip, remote_port, is_game_port) in list {
+                        if let Some(rtt) = ping_remote_server(remote_ip, remote_port) {
+                            // 모든 온라인 게임 공통 다중 서버 계층 판별 알고리즘:
+                            // - 1티어 (초근접 국내/지역 서버, RTT < 65ms): 가중치 +2500
+                            // - 2티어 (아시아-태평양 근거리 서버, 65ms <= RTT < 115ms): 가중치 +1200
+                            // - 3티어 (해외 파티/로비/인증 서버, RTT >= 115ms): 기본 점수 +100
+                            // - 추가 가중치: 동일 티어 내에서는 게임 전용 포트(+400)가 웹/CDN보다 항상 우선
+                            // - 차등 점수: RTT가 낮을수록 높은 점수 (-rtt)
+                            let tier_score = if rtt < 65.0 {
+                                2500.0
+                            } else if rtt < 115.0 {
+                                1200.0
                             } else {
-                                "해외/로비"
+                                100.0
                             };
-                            let label = format!("🎮 {} ({}: {}:{})", game_title, stage, remote_ip, remote_port);
-                            best_conn = Some((rtt, label, true, remote_ip, remote_port, is_game_port));
+                            let port_score = if is_game_port { 400.0 } else { 0.0 };
+                            let total_score = tier_score + port_score - rtt;
+
+                            if total_score > best_score {
+                                best_score = total_score;
+                                let stage = if is_game_port {
+                                    if rtt < 115.0 {
+                                        "인게임 세션"
+                                    } else {
+                                        "해외 인게임"
+                                    }
+                                } else if rtt < 115.0 {
+                                    "게임 서버"
+                                } else {
+                                    "해외/로비"
+                                };
+                                let label = format!("🎮 {} ({}: {}:{})", game_title, stage, remote_ip, remote_port);
+                                best_conn = Some((rtt, label, true, remote_ip, remote_port, is_game_port));
+                            }
                         }
                     }
-                }
+                    best_conn
+                };
+
+                let best_conn = eval_candidates(&live_game_candidates)
+                    .or_else(|| eval_candidates(&fallback_candidates));
 
                 if let Some((rtt, label, is_game, s_ip, s_port, s_is_game_port)) = best_conn {
-                    if rtt < 115.0 {
+                    if s_is_game_port || rtt < 115.0 {
                         sticky_server = Some((target_pid, s_ip, s_port, s_is_game_port, Instant::now()));
                     }
                     measured = Some((rtt, label, is_game, s_ip.to_string(), s_port));
@@ -2801,6 +2817,9 @@ const KNOWN_GAMES: &[(&str, &str)] = &[
     ("playgtav.exe", "Grand Theft Auto V"),
     ("rdr2.exe", "Red Dead Redemption 2"),
     ("poe2.exe", "Path of Exile 2"),
+    ("pathofexile2.exe", "Path of Exile 2"),
+    ("pathofexile2_x64.exe", "Path of Exile 2"),
+    ("pathofexile_kg.exe", "Path of Exile 2"),
     ("pathofexile_x64.exe", "Path of Exile"),
     ("pathofexilesteam.exe", "Path of Exile"),
     ("pathofexile.exe", "Path of Exile"),
@@ -3007,6 +3026,7 @@ fn is_blacklisted_system_process(exe_lower: &str) -> bool {
         "icue.exe", "nzxt cam.exe", "lively.exe",
         "audiodg.exe", "spoolsv.exe", "fontdrvhost.exe", "sihost.exe", "ctfmon.exe",
         "ngm.exe", "nexonplug.exe", "stove.exe", "stoveupdater.exe", "smilegatelauncher.exe",
+        "poe2_launcher.exe", "poe2way-desktop.exe", "awakened-poe-trade.exe", "exiled-exchange-2.exe",
         // 캡처 도구, 화면 캡처, 녹화 오버레이 및 시스템 보조 유틸리티 프로세스
         "screenclippinghost.exe", "snippingtool.exe", "snippingtoolapp.exe", "snippingtoolhost.exe",
         "screenclipping.exe", "capturehost.exe", "snipaste.exe", "sharex.exe", "lightshot.exe",
