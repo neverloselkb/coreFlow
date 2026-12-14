@@ -6,7 +6,7 @@
 
 [![Language](https://img.shields.io/badge/Language-Rust-orange?logo=rust)](https://www.rust-lang.org/)
 [![Platform](https://img.shields.io/badge/Platform-Windows%20%7C%20macOS%20(Universal)-0078D6?logo=apple)](https://github.com/neverloselkb/coreFlow/releases)
-[![Version](https://img.shields.io/badge/Release-v1.0.18-blue?logo=github)](https://github.com/neverloselkb/coreFlow/releases)
+[![Version](https://img.shields.io/badge/Release-v1.0.19-blue?logo=github)](https://github.com/neverloselkb/coreFlow/releases)
 [![License](https://img.shields.io/badge/License-MIT-green)](#)
 
 </div>
@@ -83,6 +83,7 @@
 
 ## 📋 최근 주요 업데이트 내역 (Changelog)
 
+- **`v1.0.19`**: 프로세스별·게임 피크 CPU 사용률을 전체 CPU 기준 `0~100%`로 정규화(기존 `game_play_log.tsv` 기록 자동 보정 포함) 및 메모리·클럭·디스크 용량 등 주요 숫자 세 자리 콤마 포맷팅 적용
 - **`v1.0.18`**: 살아있는 게임 전용 포트 최우선 평가로 POE2 등 해외 파티/거래 인스턴스 이동 시 실시간 핑 즉시 전환, 카카오게임즈 POE2(`PathOfExile_KG.exe`) 공식 DB 등록 및 거래 보조 앱 제외, Windows ZIP 압축본(`CoreFlow_Setup-Windows.zip` / `CoreFlow-Windows-Portable.zip`) 자동 배포 추가
 - **`v1.0.17`**: `CoreFlow_Setup` 및 `CoreFlow` 앱 창에 `--disable-extensions`, `--disable-component-extensions-with-background-pages`, `--disable-default-apps`, `--disable-sync`, `--no-proxy-server` 플래그를 적용해 AdGuard 등 광고차단 확장 및 시스템 프록시 간섭 차단
 - **`v1.0.16`**: 특정 백신 웹 감시·VPN·로컬 프록시 및 브라우저 환경에서 `CoreFlow_Setup.exe` / `CoreFlow.exe` 실행 시 TCP 헤더 분할 수신으로 `Forbidden`이 표시되던 버그 수정 (`read_http_head` 완전 수신 및 초기 진입/API 검증 분리)

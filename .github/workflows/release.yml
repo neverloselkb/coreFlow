@@ -151,15 +151,22 @@ jobs:
             release-assets/CoreFlow-macOS-universal.zip
             release-assets/SHA256SUMS.txt
           tag_name: ${{ github.ref_name }}
-          name: CoreFlow ${{ github.ref_name }} — POE2 실시간 인스턴스 핑 전환 정확도 개선 및 Windows ZIP 배포본 추가
+          name: CoreFlow ${{ github.ref_name }} — 프로세스·피크 CPU 0~100% 정규화 및 숫자 세 자리 콤마 가독성 개선
           body: |
             ## 🚀 CoreFlow ${{ github.ref_name }} 릴리스 노트
 
-            CoreFlow ${{ github.ref_name }}는 **Path of Exile 2(POE2) 등 멀티 인스턴스 게임의 서버 이동 시 실시간 핑 전환 정확도 개선**, **카카오게임즈 POE2(`PathOfExile_KG.exe`) 공식 지원**, 그리고 **Edge 다운로드 경고 완화를 위한 Windows ZIP 압축본 자동 배포**를 포함한 업데이트입니다.
+            CoreFlow ${{ github.ref_name }}는 **프로세스별·게임 피크 CPU 사용률을 Windows 작업 관리자와 동일한 전체 CPU 기준(0~100%)으로 정규화**하고, **메모리·클럭·디스크 용량 등 주요 숫자에 세 자리 콤마를 적용**해 가독성을 높인 업데이트입니다.
 
             ---
 
-            ### 🌐 v1.0.18 게임 핑 측정 정확도 개선 & Windows ZIP 배포 추가
+            ### 📊 v1.0.19 CPU 표기 정규화 및 숫자 가독성 개선
+            - **프로세스·게임 피크 CPU `0~100%` 정규화**: 기존 논리 코어 합산 방식(예: 16스레드 기준 `1422%`) 대신 Windows 작업 관리자와 동일한 전체 CPU 기준(`0.0% ~ 100.0%`)으로 통일했습니다.
+            - **기존 게임 플레이 로그 자동 보정**: `game_play_log.tsv`에 이미 `100%`를 초과해 저장돼 있던 이전 세션의 피크 CPU 수치도 앱 실행 시 논리 코어 수 기준으로 자동 보정·저장됩니다.
+            - **숫자 세 자리 콤마 포맷팅(`fmtNum`) 적용**: 게임 플레이 기록(`RAM 13,739 MB`), 프로세스 메모리, GPU 클럭(`MHz`), VRAM(`MB`), 디스크 용량(`GB`) 등 큰 숫자 전반에 천 단위 구분 콤마를 적용했습니다.
+
+            ---
+
+            ### 🌐 v1.0.18 게임 핑 측정 정확도 개선 & Windows ZIP 배포 추가 (이전 버전 포함 내용)
             - **살아있는 게임 전용 포트 최우선 평가**: 게임 프로세스에 실제 인게임 전용 포트 연결이 살아 있을 때는 이미 종료된 이전 인스턴스 캐시(`sticky_server`)나 백그라운드 `443` CDN/API 소켓을 섞지 않고 현재 활성 게임 서버만 측정하도록 개선했습니다. 이제 서울 은신처에서 일본·싱가포르·미국 파티/거래 인스턴스로 이동해도 1.5초 안에 새 서버의 실제 핑으로 즉시 전환됩니다.
             - **Path of Exile 2 한국판 공식 등록 & 거래 보조 앱 제외**: `PathOfExile_KG.exe`, `PathOfExile2.exe`, `PathOfExile2_x64.exe`를 공식 게임 DB에 추가하고 `POE2_Launcher.exe`, `poe2way-desktop.exe`, `awakened-poe-trade.exe`, `exiled-exchange-2.exe`를 런처·오버레이 블랙리스트에 등록했습니다.
             - **Windows ZIP 압축본(`CoreFlow_Setup-Windows.zip`, `CoreFlow-Windows-Portable.zip`) 추가**: Microsoft Edge의 단독 `.exe` 다운로드 평판 경고를 완화하기 위해 ZIP 압축 배포본을 기본 에셋 및 `SHA256SUMS.txt`에 함께 제공합니다.
