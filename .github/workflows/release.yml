@@ -151,15 +151,22 @@ jobs:
             release-assets/CoreFlow-macOS-universal.zip
             release-assets/SHA256SUMS.txt
           tag_name: ${{ github.ref_name }}
-          name: CoreFlow ${{ github.ref_name }} — 광고차단기(AdGuard 등)·확장·프록시 간섭 차단 및 호환성 강화
+          name: CoreFlow ${{ github.ref_name }} — POE2 실시간 인스턴스 핑 전환 정확도 개선 및 Windows ZIP 배포본 추가
           body: |
             ## 🚀 CoreFlow ${{ github.ref_name }} 릴리스 노트
 
-            CoreFlow ${{ github.ref_name }}는 **AdGuard·uBlock 등 광고차단 확장 프로그램 및 시스템 프록시 환경에서 설치기(`CoreFlow_Setup.exe`)와 메인 앱(`CoreFlow.exe`)이 간섭받지 않도록 브라우저 격리 옵션을 강화**한 업데이트입니다.
+            CoreFlow ${{ github.ref_name }}는 **Path of Exile 2(POE2) 등 멀티 인스턴스 게임의 서버 이동 시 실시간 핑 전환 정확도 개선**, **카카오게임즈 POE2(`PathOfExile_KG.exe`) 공식 지원**, 그리고 **Edge 다운로드 경고 완화를 위한 Windows ZIP 압축본 자동 배포**를 포함한 업데이트입니다.
 
             ---
 
-            ### 🛡️ v1.0.17 브라우저 확장·프록시 격리 및 광고차단기 호환성 강화
+            ### 🌐 v1.0.18 게임 핑 측정 정확도 개선 & Windows ZIP 배포 추가
+            - **살아있는 게임 전용 포트 최우선 평가**: 게임 프로세스에 실제 인게임 전용 포트 연결이 살아 있을 때는 이미 종료된 이전 인스턴스 캐시(`sticky_server`)나 백그라운드 `443` CDN/API 소켓을 섞지 않고 현재 활성 게임 서버만 측정하도록 개선했습니다. 이제 서울 은신처에서 일본·싱가포르·미국 파티/거래 인스턴스로 이동해도 1.5초 안에 새 서버의 실제 핑으로 즉시 전환됩니다.
+            - **Path of Exile 2 한국판 공식 등록 & 거래 보조 앱 제외**: `PathOfExile_KG.exe`, `PathOfExile2.exe`, `PathOfExile2_x64.exe`를 공식 게임 DB에 추가하고 `POE2_Launcher.exe`, `poe2way-desktop.exe`, `awakened-poe-trade.exe`, `exiled-exchange-2.exe`를 런처·오버레이 블랙리스트에 등록했습니다.
+            - **Windows ZIP 압축본(`CoreFlow_Setup-Windows.zip`, `CoreFlow-Windows-Portable.zip`) 추가**: Microsoft Edge의 단독 `.exe` 다운로드 평판 경고를 완화하기 위해 ZIP 압축 배포본을 기본 에셋 및 `SHA256SUMS.txt`에 함께 제공합니다.
+
+            ---
+
+            ### 🛡️ v1.0.17 브라우저 확장·프록시 격리 및 광고차단기 호환성 강화 (이전 버전 포함 내용)
             - **확장 프로그램·동기화·시스템 프록시 원천 차단**: `CoreFlow_Setup.exe` 및 `CoreFlow.exe`(Windows·macOS 공통)의 앱 창 실행 시 `--disable-extensions`, `--disable-component-extensions-with-background-pages`, `--disable-default-apps`, `--disable-sync`, `--no-proxy-server` 플래그를 적용해 AdGuard 확장, uBlock Origin, Dark Reader 및 시스템 HTTP 프록시가 로컬 UI에 개입하지 못하도록 격리했습니다.
             - **AdGuard 데스크톱 WFP 필터 호환(v1.0.16 포함)**: 로컬 HTTP 서버의 `read_http_head` 완전 수신 및 초기 진입 검증 분리를 통해 커널 레벨 네트워크 필터가 TCP 패킷을 분할하더라도 `Forbidden` 없이 정상 실행됩니다.
 
