@@ -3374,6 +3374,10 @@ fn load_game_sessions() -> Vec<GameSessionRecord> {
     let path = game_log_file_path();
     let mut list = Vec::new();
     let mut filtered_any = false;
+    let logical_cores = std::thread::available_parallelism()
+        .map(|n| n.get() as f32)
+        .unwrap_or(1.0)
+        .max(1.0);
     if let Ok(content) = std::fs::read_to_string(&path) {
         let trimmed = content.trim_start_matches('\u{feff}');
         for (idx, line) in trimmed.lines().enumerate() {
@@ -3389,7 +3393,12 @@ fn load_game_sessions() -> Vec<GameSessionRecord> {
                 let start_ts = parts[4].trim().parse::<u64>().unwrap_or(0);
                 let end_ts = parts[5].trim().parse::<u64>().unwrap_or(0);
                 let duration_secs = parts[6].trim().parse::<u64>().unwrap_or(0);
-                let max_cpu = parts[7].trim().parse::<f32>().unwrap_or(0.0);
+                let mut max_cpu = parts[7].trim().parse::<f32>().unwrap_or(0.0);
+                if max_cpu > 100.0 {
+                    // 구버전에서 코어 합산(예: 1422%)으로 저장된 기록을 전체 CPU 기준(0~100%)으로 자동 정규화
+                    max_cpu = (max_cpu / logical_cores).clamp(0.0, 100.0);
+                    filtered_any = true;
+                }
                 let max_mem_mb = parts[8].trim().parse::<f64>().unwrap_or(0.0);
                 let avg_fps = parts
                     .get(9)
@@ -3758,6 +3767,11 @@ impl StatsCollector {
         };
 
         // 실행 중인 실제 게임 또는 사용자가 수동 지정한 타겟 프로세스 감지
+        // sysinfo::Process::cpu_usage()는 논리 코어 합산(예: 16스레드 최대 1600%)을 반환하므로
+        // Windows 작업 관리자 기준 전체 CPU 점유율(0~100%)로 정규화
+        let logical_cores = self.sys.cpus().len().max(1) as f32;
+        let norm_cpu = |raw: f32| (raw / logical_cores).clamp(0.0, 100.0);
+
         let mut detected_game_name = String::new();
         let mut detected_game_exe = String::new();
         let mut detected_game_pid = 0u32;
@@ -3790,7 +3804,7 @@ impl StatsCollector {
                     .unwrap_or_else(|| pname_raw.to_string());
                 detected_game_exe = pname_raw.into_owned();
                 detected_game_pid = p.pid().as_u32();
-                detected_game_cpu = p.cpu_usage();
+                detected_game_cpu = norm_cpu(p.cpu_usage());
                 detected_game_mem_mb = p.memory() as f64 / 1_048_576.0;
                 detected_game_run_secs = p.run_time();
                 detected_game_start_ts = p.start_time();
@@ -3825,7 +3839,7 @@ impl StatsCollector {
                         detected_game_name = m.name;
                         detected_game_exe = pname_raw.into_owned();
                         detected_game_pid = pid;
-                        detected_game_cpu = p.cpu_usage();
+                        detected_game_cpu = norm_cpu(p.cpu_usage());
                         detected_game_mem_mb = p.memory() as f64 / 1_048_576.0;
                         detected_game_run_secs = p.run_time();
                         detected_game_start_ts = p.start_time();
@@ -3855,7 +3869,7 @@ impl StatsCollector {
                         detected_game_name = self.active_game_name.clone();
                         detected_game_exe = self.active_game_exe.clone();
                         detected_game_pid = p.pid().as_u32();
-                        detected_game_cpu = p.cpu_usage();
+                        detected_game_cpu = norm_cpu(p.cpu_usage());
                         detected_game_mem_mb = p.memory() as f64 / 1_048_576.0;
                         detected_game_run_secs = p.run_time();
                         detected_game_start_ts = p.start_time();
@@ -3894,7 +3908,7 @@ impl StatsCollector {
                             detected_game_name = fg_title;
                             detected_game_exe = pname_raw.into_owned();
                             detected_game_pid = p.pid().as_u32();
-                            detected_game_cpu = p.cpu_usage();
+                            detected_game_cpu = norm_cpu(p.cpu_usage());
                             detected_game_mem_mb = p.memory() as f64 / 1_048_576.0;
                             detected_game_run_secs = p.run_time();
                             detected_game_start_ts = p.start_time();
@@ -3957,7 +3971,7 @@ impl StatsCollector {
                 pid: p.pid().as_u32(),
                 name: p.name().to_string_lossy().into_owned(),
                 exe_path: p.exe().map(|e| e.to_path_buf()),
-                cpu: p.cpu_usage(),
+                cpu: norm_cpu(p.cpu_usage()),
                 memory: p.memory(),
             })
             .collect();
@@ -3975,7 +3989,7 @@ impl StatsCollector {
                     r#"{{"pid":{},"name":"{}","cpu":{:.1},"mem_mb":{:.1},"run_secs":{},"disk_r_mb_s":{:.2},"disk_w_mb_s":{:.2}}}"#,
                     p.pid().as_u32(),
                     name,
-                    p.cpu_usage(),
+                    norm_cpu(p.cpu_usage()),
                     mem_mb,
                     p.run_time(),
                     r_mbs,
@@ -11193,7 +11207,7 @@ const INDEX_HTML: &str = r#"<!DOCTYPE html>
           </div>
           <div style="display:flex; justify-content:space-between; align-items:center; font-size:12px; color:var(--text-muted);">
             <span>💡 <strong>탐지 근거:</strong> ${escapeHtml(c.reason)}</span>
-            <span style="font-variant-numeric:tabular-nums;">CPU <strong>${c.cpu.toFixed(1)}%</strong> • RAM <strong>${c.mem_mb.toFixed(0)} MB</strong></span>
+            <span style="font-variant-numeric:tabular-nums;">CPU <strong>${c.cpu.toFixed(1)}%</strong> • RAM <strong>${fmtNum(c.mem_mb)} MB</strong></span>
           </div>
         </div>
       `;
@@ -11257,7 +11271,7 @@ const INDEX_HTML: &str = r#"<!DOCTYPE html>
           <div class="proc-name-cell" style="overflow:hidden; text-overflow:ellipsis; white-space:nowrap; max-width:260px;">
             ${procIconHtml(p.name, 16)}
             <strong style="color:var(--text-normal);">${escapeHtml(p.name)}</strong>
-            <span style="color:var(--text-muted); margin-left:4px;">(PID: ${p.pid} • ${p.mem_mb.toFixed(0)} MB)</span>
+            <span style="color:var(--text-muted); margin-left:4px;">(PID: ${p.pid} • ${fmtNum(p.mem_mb)} MB)</span>
           </div>
           <div style="display:flex; gap:4px;">
             <button class="btn secondary" style="padding:2px 8px; font-size:11px;" onclick="selectGameCandidate('${escapeJsStr(p.name)}')">타겟 지정</button>
@@ -11515,6 +11529,12 @@ const INDEX_HTML: &str = r#"<!DOCTYPE html>
 
   function escapeHtml(s) {
     return String(s).replace(/[&<>"']/g, c => ({ '&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;' }[c]));
+  }
+
+  function fmtNum(n, digits = 0) {
+    const v = Number(n || 0);
+    if (!Number.isFinite(v)) return '0';
+    return v.toLocaleString('ko-KR', { minimumFractionDigits: digits, maximumFractionDigits: digits });
   }
 
   // 뽀모도로 타이머 제어
@@ -11844,7 +11864,7 @@ const INDEX_HTML: &str = r#"<!DOCTYPE html>
     });
     const sumAvailGb = Math.max(0, sumTotalGb - sumUsedGb);
     document.getElementById('nd-total-storage-badge').textContent =
-      `총 ${sumUsedGb.toFixed(0)} / ${sumTotalGb.toFixed(0)} GB 사용 (여유 ${sumAvailGb.toFixed(0)} GB)`;
+      `총 ${fmtNum(sumUsedGb)} / ${fmtNum(sumTotalGb)} GB 사용 (여유 ${fmtNum(sumAvailGb)} GB)`;
 
     const drivesListEl = document.getElementById('nd-drives-list');
     if (disks.length === 0) {
@@ -11869,8 +11889,8 @@ const INDEX_HTML: &str = r#"<!DOCTYPE html>
               <div class="progress-fill" style="width: ${pct.toFixed(1)}%; background-color: ${barColor};"></div>
             </div>
             <div class="rank-meta-row">
-              <span>사용 중: <strong>${Number(dk.used_gb).toFixed(1)} GB</strong> / 전체 <strong>${Number(dk.total_gb).toFixed(1)} GB</strong></span>
-              <span style="color: var(--neon-green); font-weight: 700;">여유 공간: ${Number(dk.avail_gb).toFixed(1)} GB</span>
+              <span>사용 중: <strong>${fmtNum(dk.used_gb, 1)} GB</strong> / 전체 <strong>${fmtNum(dk.total_gb, 1)} GB</strong></span>
+              <span style="color: var(--neon-green); font-weight: 700;">여유 공간: ${fmtNum(dk.avail_gb, 1)} GB</span>
             </div>
           </div>
         `;
@@ -11913,7 +11933,7 @@ const INDEX_HTML: &str = r#"<!DOCTYPE html>
               ${w.toFixed(2)} MB/s
             </td>
             <td style="font-variant-numeric: tabular-nums; font-size: 12px; color: var(--text-muted);">
-              CPU ${p.cpu.toFixed(1)}% • ${p.mem_mb.toFixed(0)} MB
+              CPU ${p.cpu.toFixed(1)}% • ${fmtNum(p.mem_mb)} MB
             </td>
           </tr>
         `;
@@ -11970,9 +11990,9 @@ const INDEX_HTML: &str = r#"<!DOCTYPE html>
 
     document.getElementById('gl-today-time').textContent = formatHMS(todayTotalSecs);
     document.getElementById('gl-week-time').textContent = `최근 7일 합산: ${formatHMS(weekTotalSecs)} (${formatDurationReadable(weekTotalSecs)})`;
-    document.getElementById('gl-total-games-badge').textContent = `${allGameSet.size}개 게임`;
+    document.getElementById('gl-total-games-badge').textContent = `${fmtNum(allGameSet.size)}개 게임`;
     document.getElementById('gl-total-time').textContent = formatHMS(allTotalSecs);
-    document.getElementById('gl-total-sessions').textContent = `총 ${logs.length}회 세션`;
+    document.getElementById('gl-total-sessions').textContent = `총 ${fmtNum(logs.length)}회 세션`;
 
     // 3. 선택된 기간(7d / 30d / today / all) 기준 게임별 랭킹 집계
     const periodFiltered = logs.filter(item => {
@@ -12085,10 +12105,10 @@ const INDEX_HTML: &str = r#"<!DOCTYPE html>
             <div style="display:flex; flex-wrap:wrap; gap:6px; margin-top:2px;">
               ${fpsBadgeHtml}
               ${tempBadgeHtml}
-              <span class="badge" style="font-variant-numeric:tabular-nums;">피크 CPU ${g.maxCpu.toFixed(0)}% · RAM ${g.maxMemMb.toFixed(0)}MB</span>
+              <span class="badge" style="font-variant-numeric:tabular-nums;">피크 CPU ${fmtNum(g.maxCpu)}% · RAM ${fmtNum(g.maxMemMb)} MB</span>
             </div>
             <div class="rank-meta-row">
-              <span>비중 <strong>${share.toFixed(1)}%</strong> • 총 <strong>${g.sessions}회</strong> 실행 (${formatDurationReadable(g.totalSecs)})</span>
+              <span>비중 <strong>${share.toFixed(1)}%</strong> • 총 <strong>${fmtNum(g.sessions)}회</strong> 실행 (${formatDurationReadable(g.totalSecs)})</span>
               <span>최근: ${lastDateStr}</span>
             </div>
           </div>
@@ -12140,7 +12160,7 @@ const INDEX_HTML: &str = r#"<!DOCTYPE html>
             ${maxGpuTemp > 0
               ? `🌡️ <strong style="color:${tempColor}">${maxGpuTemp.toFixed(0)}°C</strong> <span style="color:var(--text-muted)">(GPU ${maxGpuUsage.toFixed(0)}%)</span><br>`
               : ''}
-            <span style="font-size:11px; color:var(--text-muted);">CPU <strong style="color:var(--text-normal)">${Number(item.max_cpu || 0).toFixed(1)}%</strong> • RAM <strong style="color:var(--text-normal)">${Number(item.max_mem_mb || 0).toFixed(0)}MB</strong></span>
+            <span style="font-size:11px; color:var(--text-muted);">CPU <strong style="color:var(--text-normal)">${Number(item.max_cpu || 0).toFixed(1)}%</strong> • RAM <strong style="color:var(--text-normal)">${fmtNum(item.max_mem_mb)} MB</strong></span>
           </td>
           <td style="text-align: right;">
             <button class="todo-del" onclick="deleteGameLogItem('${escapeJsStr(item.id)}')" title="이 세션 기록 삭제">삭제</button>
@@ -12233,7 +12253,7 @@ const INDEX_HTML: &str = r#"<!DOCTYPE html>
         <td style="color: var(--text-muted); font-variant-numeric: tabular-nums;">${p.pid}</td>
         <td style="font-weight: 600;"><span class="proc-name-cell">${procIconHtml(p.name, 16)}<span>${escapeHtml(p.name)}</span></span></td>
         <td style="color: ${p.cpu > 25 ? 'var(--orange)' : 'var(--brand)'}; font-weight: 600; font-variant-numeric: tabular-nums;">${p.cpu.toFixed(1)}%</td>
-        <td style="font-variant-numeric: tabular-nums;">${p.mem_mb.toFixed(1)} MB</td>
+        <td style="font-variant-numeric: tabular-nums;">${fmtNum(p.mem_mb, 1)} MB</td>
       </tr>
     `).join('');
   }
@@ -12965,7 +12985,7 @@ const INDEX_HTML: &str = r#"<!DOCTYPE html>
       }
 
       document.getElementById('gpu-power-pill').textContent = `${(g.power_w || 0).toFixed(1)} W`;
-      document.getElementById('gpu-clock-pill').textContent = `${g.clock_mhz || 0} MHz`;
+      document.getElementById('gpu-clock-pill').textContent = `${fmtNum(g.clock_mhz || 0)} MHz`;
       document.getElementById('gpu-vram-pct-pill').textContent = `VRAM ${vramPct.toFixed(0)}%`;
       const miniStatusEl = document.getElementById('mini-status');
       if (miniStatusEl) miniStatusEl.textContent = '로컬 계측 활성';
@@ -13126,7 +13146,7 @@ const INDEX_HTML: &str = r#"<!DOCTYPE html>
           document.getElementById('strip-disk-summary').innerHTML = `<span class="strip-drive-list">${disks.map(dk => {
             const pct = Number(dk.used_pct || 0);
             const pctColor = pct >= 90 ? 'var(--red)' : (pct >= 75 ? 'var(--yellow)' : 'var(--green)');
-            const availGb = Number(dk.avail_gb || 0).toFixed(0);
+            const availGb = fmtNum(dk.avail_gb);
             return `<span class="strip-drive-chip"><span class="strip-drive-letter">${escapeHtml(dk.mount)}</span><span class="strip-drive-pct" style="color:${pctColor}">${pct.toFixed(0)}%</span><span class="strip-drive-free">${availGb}GB 여유</span></span>`;
           }).join('')}</span>`;
         }
@@ -14581,7 +14601,7 @@ const INDEX_HTML: &str = r#"<!DOCTYPE html>
                         <td style="color:var(--text-muted)">${p.pid}</td>
                         <td style="font-weight:700;"><span class="proc-name-cell">${procIconHtml(p.name, 16)}<span>${escapeHtml(p.name)}</span></span></td>
                         <td style="color:var(--orange); font-weight:800;">${p.cpu.toFixed(1)}%</td>
-                        <td>${p.mem_mb.toFixed(0)} MB</td>
+                        <td>${fmtNum(p.mem_mb)} MB</td>
                       </tr>
                     `).join('')}
                   </tbody>
@@ -14691,7 +14711,7 @@ const INDEX_HTML: &str = r#"<!DOCTYPE html>
                         <tr>
                           <td style="color:var(--text-muted)">${p.pid}</td>
                           <td style="font-weight:700;"><span class="proc-name-cell">${procIconHtml(p.name, 16)}<span>${escapeHtml(p.name)}</span></span></td>
-                          <td style="color:var(--purple); font-weight:800;">${p.mem_mb.toFixed(1)} MB</td>
+                          <td style="color:var(--purple); font-weight:800;">${fmtNum(p.mem_mb, 1)} MB</td>
                           <td>${pct.toFixed(1)}%</td>
                           <td>${p.cpu.toFixed(1)}%</td>
                         </tr>
@@ -14718,7 +14738,7 @@ const INDEX_HTML: &str = r#"<!DOCTYPE html>
                 <div class="core-chip">
                   <div class="core-chip-top">
                     <span class="proc-name-cell" style="color:var(--text-normal); font-weight:600;">${procIconHtml(p.name, 15)}<span>${escapeHtml(p.name)} <small style="color:var(--text-muted)">(PID: ${p.pid})</small></span></span>
-                    <strong style="color:var(--purple); flex-shrink:0;">${p.mem_mb.toFixed(1)} MB (${pct.toFixed(1)}%)</strong>
+                    <strong style="color:var(--purple); flex-shrink:0;">${fmtNum(p.mem_mb, 1)} MB (${pct.toFixed(1)}%)</strong>
                   </div>
                   <div class="progress-track" style="height: 7px;">
                     <div class="progress-fill" style="width: ${pct}%; background-color: var(--purple);"></div>
@@ -14743,7 +14763,7 @@ const INDEX_HTML: &str = r#"<!DOCTYPE html>
         <div class="kpi-box"><span class="kpi-label">VRAM 사용량</span><span class="kpi-val">${s.vramUsedGb.toFixed(2)} / ${s.vramTotalGb.toFixed(1)} GB (${s.vramPct.toFixed(0)}%)</span></div>
         <div class="kpi-box"><span class="kpi-label">GPU 코어 온도</span><span class="kpi-val" style="color:${s.tempC >= 75 ? 'var(--red)' : 'var(--neon-green)'}">${s.tempC.toFixed(0)}°C (최고 ${tempSt.max.toFixed(0)}°C)</span></div>
         <div class="kpi-box"><span class="kpi-label">실시간 소비 전력</span><span class="kpi-val">⚡ ${(g.power_w || 0).toFixed(1)} W</span></div>
-        <div class="kpi-box"><span class="kpi-label">그래픽 코어 클럭</span><span class="kpi-val">⏱️ ${g.clock_mhz || 0} MHz</span></div>
+        <div class="kpi-box"><span class="kpi-label">그래픽 코어 클럭</span><span class="kpi-val">⏱️ ${fmtNum(g.clock_mhz || 0)} MHz</span></div>
       `;
 
       if (isGrid) {
@@ -14762,7 +14782,7 @@ const INDEX_HTML: &str = r#"<!DOCTYPE html>
                     <tr><td>최근 60초 최고 부하</td><td style="color:var(--orange)"><strong>${st.max.toFixed(1)}%</strong></td></tr>
                     <tr><td>GPU 코어 온도</td><td style="color:${s.tempC >= 78 ? 'var(--red)' : (s.tempC >= 65 ? 'var(--yellow)' : 'var(--neon-green)')}"><strong>${s.tempC.toFixed(0)}°C (최고 ${tempSt.max.toFixed(0)}°C)</strong></td></tr>
                     <tr><td>실시간 소비 전력</td><td><strong>⚡ ${(g.power_w || 0).toFixed(1)} W</strong></td></tr>
-                    <tr><td>그래픽 코어 클럭</td><td><strong>⏱️ ${g.clock_mhz || 0} MHz</strong></td></tr>
+                    <tr><td>그래픽 코어 클럭</td><td><strong>⏱️ ${fmtNum(g.clock_mhz || 0)} MHz</strong></td></tr>
                   </tbody>
                 </table>
               </div>
@@ -14775,8 +14795,8 @@ const INDEX_HTML: &str = r#"<!DOCTYPE html>
               <div class="detail-num-table-wrap">
                 <table class="detail-num-table">
                   <tbody>
-                    <tr><td>전용 VRAM 사용량</td><td style="color:var(--orange)"><strong>${s.vramUsedGb.toFixed(2)} GB (${(g.vram_used_mb || 0).toFixed(0)} MB)</strong></td></tr>
-                    <tr><td>전용 VRAM 총 용량</td><td><strong>${s.vramTotalGb.toFixed(1)} GB (${(g.vram_total_mb || 0).toFixed(0)} MB)</strong></td></tr>
+                    <tr><td>전용 VRAM 사용량</td><td style="color:var(--orange)"><strong>${s.vramUsedGb.toFixed(2)} GB (${fmtNum(g.vram_used_mb || 0)} MB)</strong></td></tr>
+                    <tr><td>전용 VRAM 총 용량</td><td><strong>${s.vramTotalGb.toFixed(1)} GB (${fmtNum(g.vram_total_mb || 0)} MB)</strong></td></tr>
                     <tr><td>VRAM 가용(여유) 공간</td><td style="color:var(--neon-green)"><strong>${Math.max(0, s.vramTotalGb - s.vramUsedGb).toFixed(2)} GB</strong></td></tr>
                     <tr><td>VRAM 점유율</td><td><strong>${s.vramPct.toFixed(1)}%</strong></td></tr>
                     <tr><td>온도 상태 평가</td><td style="color:${s.tempC >= 78 ? 'var(--red)' : (s.tempC >= 65 ? 'var(--yellow)' : 'var(--neon-green)')}"><strong>${s.tempC >= 78 ? '🔴 과열 주의 (고온)' : (s.tempC >= 65 ? '🟡 보통' : '🟢 매우 쾌적 (저온)')}</strong></td></tr>
@@ -14807,7 +14827,7 @@ const INDEX_HTML: &str = r#"<!DOCTYPE html>
           <div style="display:flex; flex-direction:column; gap:6px; margin-top:4px;">
             <div style="display:flex; justify-content:space-between; font-size:12px; font-weight:600;">
               <span>전용 비디오 메모리 (VRAM) 점유율</span>
-              <span>${(g.vram_used_mb || 0).toFixed(0)} MB / ${(g.vram_total_mb || 0).toFixed(0)} MB (${s.vramPct.toFixed(1)}%)</span>
+              <span>${fmtNum(g.vram_used_mb || 0)} MB / ${fmtNum(g.vram_total_mb || 0)} MB (${s.vramPct.toFixed(1)}%)</span>
             </div>
             <div class="progress-track" style="height: 10px;">
               <div class="progress-fill" style="width: ${Math.min(100, s.vramPct)}%; background-color: var(--orange);"></div>
