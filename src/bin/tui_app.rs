@@ -525,29 +525,40 @@ fn compute_swapchain_fps(hist: &SwapChainFrameHistory) -> Option<PidFpsMetrics> 
         return None;
     }
     let last_ts = *hist.timestamps.back()?;
-    let window_1s_start = last_ts - ETW_TICKS_PER_SEC;
+    // 500ms 고속 슬라이딩 윈도우로 FPS/프레임타임이 장면 전환에 2배 더 빠릿하게 반응 (저프레임 구간은 1초 폴백)
+    let half_sec_ticks = ETW_TICKS_PER_SEC / 2;
+    let mut window_start = last_ts - half_sec_ticks;
+    let mut fallback_span = 0.5f64;
 
-    let first_in_1s_idx = hist
+    let mut first_in_win_idx = hist
         .timestamps
         .iter()
-        .position(|&t| t >= window_1s_start)
+        .position(|&t| t >= window_start)
         .unwrap_or(0);
 
-    let recent_len = hist.timestamps.len() - first_in_1s_idx;
+    let mut recent_len = hist.timestamps.len() - first_in_win_idx;
+    if recent_len < 4 {
+        window_start = last_ts - ETW_TICKS_PER_SEC;
+        fallback_span = 1.0f64;
+        first_in_win_idx = hist
+            .timestamps
+            .iter()
+            .position(|&t| t >= window_start)
+            .unwrap_or(0);
+        recent_len = hist.timestamps.len() - first_in_win_idx;
+    }
     if recent_len < 2 {
         return None;
     }
 
-    let first_ts_in_1s = hist.timestamps[first_in_1s_idx];
-    // 최근 1초 윈도우 시작점 근처에서 연속 렌더링 중인지, 아니면 긴 멈춤 후 일부만 렌더링된 것인지 판별
-    let (interval_count, span_secs) = if first_in_1s_idx > 0
-        && (first_ts_in_1s - window_1s_start) > (ETW_TICKS_PER_SEC / 4)
+    let first_ts_in_win = hist.timestamps[first_in_win_idx];
+    let (interval_count, span_secs) = if first_in_win_idx > 0
+        && (first_ts_in_win - window_start) > (ETW_TICKS_PER_SEC / 4)
     {
-        // 윈도우 초반에 250ms 이상의 긴 프레임 멈춤 공백이 있었던 경우 1초 전체 폭으로 계산
-        (recent_len as f64, 1.0f64)
+        (recent_len as f64, fallback_span)
     } else {
-        // 연속 렌더링 중인 게임: 실제 첫 프레임과 마지막 프레임 사이의 순수 하드웨어 QPC 간격으로 나눔 (ETW 버퍼 플러시 지연과 무관하게 100% 정확한 FPS 산출)
-        let raw_span = (last_ts - first_ts_in_1s) as f64 / (ETW_TICKS_PER_SEC as f64);
+        // 연속 렌더링 중인 게임: 실제 첫 프레임과 마지막 프레임 사이의 순수 하드웨어 QPC 간격으로 나눔
+        let raw_span = (last_ts - first_ts_in_win) as f64 / (ETW_TICKS_PER_SEC as f64);
         ((recent_len - 1) as f64, raw_span)
     };
 
@@ -651,7 +662,7 @@ fn spawn_fps_etw_monitor() {
                 (*props_ptr).wnode.flags = 0x00020000; // WNODE_FLAG_TRACED_GUID
                 (*props_ptr).wnode.client_context = 1; // QPC 고정밀 타임스탬프 캡처
                 (*props_ptr).log_file_mode = 0x00000100; // EVENT_TRACE_REAL_TIME_MODE
-                (*props_ptr).buffer_size = 16;
+                (*props_ptr).buffer_size = 4; // 4KB 소형 버퍼로 고주사율 게임 프레임을 더 자주 즉시 플러시
                 (*props_ptr).minimum_buffers = 4;
                 (*props_ptr).maximum_buffers = 32;
                 (*props_ptr).flush_timer = 1;
@@ -2417,7 +2428,7 @@ fn spawn_ping_monitor(
                 }
             }
 
-            thread::sleep(Duration::from_millis(1500));
+            thread::sleep(Duration::from_millis(1000));
         }
     });
 }
@@ -2505,8 +2516,8 @@ fn spawn_gpu_monitor(gpu_state: Arc<Mutex<GpuMetrics>>) {
             .args([
                 "--query-gpu=name,utilization.gpu,memory.used,memory.total,temperature.gpu,power.draw,clocks.current.graphics",
                 "--format=csv,noheader,nounits",
-                "-l",
-                "1",
+                "-lms",
+                "350",
             ])
             .current_dir(std::env::temp_dir())
             .no_window()
@@ -3561,6 +3572,10 @@ struct StatsCollector {
     was_game_active: bool,
     last_game_log_save: Instant,
     last_refresh: Instant,
+    last_proc_refresh: Instant,
+    proc_refresh_tick: u32,
+    cached_disk_read_mb_s: f64,
+    cached_disk_write_mb_s: f64,
     net_full_refresh_tick: u32,
 }
 
@@ -3616,32 +3631,46 @@ impl StatsCollector {
             was_game_active: false,
             last_game_log_save: Instant::now(),
             last_refresh: Instant::now() - Duration::from_secs(2),
+            last_proc_refresh: Instant::now() - Duration::from_secs(2),
+            proc_refresh_tick: 0,
+            cached_disk_read_mb_s: 0.0,
+            cached_disk_write_mb_s: 0.0,
             net_full_refresh_tick: 0,
         }
     }
 
     fn refresh_once(&mut self, meta: &Arc<Mutex<SharedMeta>>) {
-        let dt_secs = self.last_refresh.elapsed().as_secs_f64().clamp(0.2, 5.0);
+        let dt_secs = self.last_refresh.elapsed().as_secs_f64().clamp(0.1, 5.0);
         self.last_refresh = Instant::now();
 
         REFRESH_STAGE.store(1, Ordering::SeqCst);
         self.sys.refresh_cpu_usage();
         self.sys.refresh_memory();
 
-        // PEB 메모리 원격 읽기(cmd/cwd/environ) 및 토큰 조회(user)를 완전히 생략하여
-        // Windows 보안 소프트웨어/안티치트/중단된 프로세스와의 교착(Deadlock)을 원천 차단
-        REFRESH_STAGE.store(2, Ordering::SeqCst);
-        let proc_kind = sysinfo::ProcessRefreshKind::nothing()
-            .with_cpu()
-            .with_memory()
-            .with_disk_usage()
-            .with_exe(sysinfo::UpdateKind::OnlyIfNotSet);
-        self.sys
-            .refresh_processes_specifics(sysinfo::ProcessesToUpdate::All, true, proc_kind);
+        // CPU/RAM/GPU/FPS/네트워크는 330ms 고속 주기로 매 틱 갱신하고,
+        // 무거운 전체 프로세스 스캔은 3틱(~1초)마다(또는 강제 갱신 요청 시) 수행해 초고속 반응성과 초저부하를 동시에 달성
+        let forced_proc = meta.lock().map(|g| g.force_refresh).unwrap_or(false);
+        let do_proc_refresh = forced_proc
+            || self.proc_refresh_tick % 3 == 0
+            || self.last_proc_refresh.elapsed() >= Duration::from_millis(950);
+        self.proc_refresh_tick = self.proc_refresh_tick.wrapping_add(1);
+        let mut proc_dt_secs = dt_secs;
+        if do_proc_refresh {
+            proc_dt_secs = self.last_proc_refresh.elapsed().as_secs_f64().clamp(0.2, 5.0);
+            self.last_proc_refresh = Instant::now();
+            REFRESH_STAGE.store(2, Ordering::SeqCst);
+            let proc_kind = sysinfo::ProcessRefreshKind::nothing()
+                .with_cpu()
+                .with_memory()
+                .with_disk_usage()
+                .with_exe(sysinfo::UpdateKind::OnlyIfNotSet);
+            self.sys
+                .refresh_processes_specifics(sysinfo::ProcessesToUpdate::All, true, proc_kind);
+        }
 
         REFRESH_STAGE.store(3, Ordering::SeqCst);
         self.net_full_refresh_tick = self.net_full_refresh_tick.wrapping_add(1);
-        let refresh_net_list = self.net_full_refresh_tick % 10 == 1;
+        let refresh_net_list = self.net_full_refresh_tick % 30 == 1;
         self.networks.refresh(refresh_net_list);
 
         REFRESH_STAGE.store(4, Ordering::SeqCst);
@@ -3744,8 +3773,15 @@ impl StatsCollector {
                 total_disk_write_delta = total_disk_write_delta.saturating_add(du.written_bytes);
             }
         }
-        let disk_read_mb_s = (total_disk_read_delta as f64 / dt_secs) / 1_048_576.0;
-        let disk_write_mb_s = (total_disk_write_delta as f64 / dt_secs) / 1_048_576.0;
+        let (disk_read_mb_s, disk_write_mb_s) = if do_proc_refresh {
+            let r = (total_disk_read_delta as f64 / proc_dt_secs) / 1_048_576.0;
+            let w = (total_disk_write_delta as f64 / proc_dt_secs) / 1_048_576.0;
+            self.cached_disk_read_mb_s = r;
+            self.cached_disk_write_mb_s = w;
+            (r, w)
+        } else {
+            (self.cached_disk_read_mb_s, self.cached_disk_write_mb_s)
+        };
 
         procs.sort_by(|a, b| b.memory().cmp(&a.memory()));
 
@@ -3983,8 +4019,8 @@ impl StatsCollector {
                 let name = json_escape(&p.name().to_string_lossy());
                 let mem_mb = p.memory() as f64 / 1_048_576.0;
                 let du = p.disk_usage();
-                let r_mbs = (du.read_bytes as f64 / dt_secs) / 1_048_576.0;
-                let w_mbs = (du.written_bytes as f64 / dt_secs) / 1_048_576.0;
+                let r_mbs = (du.read_bytes as f64 / proc_dt_secs) / 1_048_576.0;
+                let w_mbs = (du.written_bytes as f64 / proc_dt_secs) / 1_048_576.0;
                 format!(
                     r#"{{"pid":{},"name":"{}","cpu":{:.1},"mem_mb":{:.1},"run_secs":{},"disk_r_mb_s":{:.2},"disk_w_mb_s":{:.2}}}"#,
                     p.pid().as_u32(),
@@ -6645,16 +6681,16 @@ fn run_worker(restarted: bool) {
     collector.refresh_once(&state);
     let last_refresh_ok = Arc::new(AtomicU64::new(now_secs()));
 
-    // 전용 백그라운드 메트릭 수집 스레드: HTTP 요청과 완전히 분리되어 캐시 JSON을 1초 주기로 갱신
+    // 전용 백그라운드 메트릭 수집 스레드: CPU/RAM/GPU/FPS/네트워크를 330ms(~3Hz) 고속 주기로 갱신
     {
         let st_bg = Arc::clone(&state);
         let refresh_ok_bg = Arc::clone(&last_refresh_ok);
         thread::spawn(move || {
             let mut last_tick = Instant::now();
             loop {
-                thread::sleep(Duration::from_millis(100));
+                thread::sleep(Duration::from_millis(50));
                 let forced = st_bg.lock().map(|g| g.force_refresh).unwrap_or(false);
-                if forced || last_tick.elapsed() >= Duration::from_millis(900) {
+                if forced || last_tick.elapsed() >= Duration::from_millis(330) {
                     let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
                         collector.refresh_once(&st_bg);
                     }));
@@ -13183,8 +13219,10 @@ const INDEX_HTML: &str = r#"<!DOCTYPE html>
         renderNetDiskDashboard();
       }
 
-      // 6. 녹화 중일 경우 실시간 샘플 저장
-      if (isRecording) {
+      // 6. 녹화 중일 경우 1초 단위로 실시간 샘플 저장 (350ms 고속 갱신 시에도 1샘플/초 유지)
+      const nowSampleMs = Date.now();
+      if (isRecording && (recordedSamples.length === 0 || nowSampleMs - lastRecordSampleMs >= 950)) {
+        lastRecordSampleMs = nowSampleMs;
         const now = new Date();
         const timeStr = now.toTimeString().split(' ')[0];
         const elapsedSec = Math.max(0, Math.round((now - recordStartTime) / 1000));
@@ -13226,8 +13264,11 @@ const INDEX_HTML: &str = r#"<!DOCTYPE html>
         renderMiniHud();
       }
 
-      // 7. 과열·과부하 및 장시간 플레이 스마트 경고 평가
-      evaluateSmartAlerts(d, memPct, usedGb, totalGb, vramPct, vramUsedGb, vramTotalGb, tempC, isGameRunning, targetLabel, activeRunSecs);
+      // 7. 과열·과부하 및 장시간 플레이 스마트 경고 평가 (1초 주기 유지)
+      if (nowSampleMs - lastAlertEvalMs >= 950) {
+        lastAlertEvalMs = nowSampleMs;
+        evaluateSmartAlerts(d, memPct, usedGb, totalGb, vramPct, vramUsedGb, vramTotalGb, tempC, isGameRunning, targetLabel, activeRunSecs);
+      }
     } catch (e) {
       console.error(e);
       statsFailCount++;
@@ -15616,6 +15657,9 @@ const INDEX_HTML: &str = r#"<!DOCTYPE html>
     navigator.sendBeacon('/api/quit?' + getWindowBoundsQuery());
   });
 
+  let lastRecordSampleMs = 0;
+  let lastAlertEvalMs = 0;
+
   document.getElementById('theme-mode-select').value = themeOverride;
   applyWindowsTheme(lastWinTheme);
   renderTodos();
@@ -15624,7 +15668,7 @@ const INDEX_HTML: &str = r#"<!DOCTYPE html>
   initMiniHudModeFromSaved();
   applyDashboardViewMode();
   fetchStats();
-  setInterval(fetchStats, 1000);
+  setInterval(fetchStats, 350);
   setTimeout(() => checkForUpdates(false), 3000);
 </script>
 </body>
