@@ -3996,26 +3996,42 @@ fn get_threat_db_meta() -> (usize, u64, String) {
     }
 }
 
-/// 사용자 요청 시 공개 오픈소스 악성 C2 IP 피드(abuse.ch Feodo Tracker)를 로컬로 동기화
+/// 사용자 요청 시 공개 오픈소스 악성 IP 피드(Feodo Tracker + Emerging Threats)를 로컬로 동기화
 fn sync_threat_ip_feed_action() -> Result<(usize, u64), String> {
-    let url = "https://feodotracker.abuse.ch/downloads/ipblocklist_recommended.txt";
-    let raw = https_get_bytes(url, None, 12_000, 2 * 1024 * 1024)
-        .map_err(|e| format!("위협 IP 피드 다운로드 실패: {}", e))?;
-    let text = String::from_utf8_lossy(&raw);
+    let feeds = [
+        "https://feodotracker.abuse.ch/downloads/ipblocklist.txt",
+        "https://rules.emergingthreats.net/blockrules/compromised-ips.txt",
+    ];
     let mut parsed_ips = HashSet::new();
-    let mut clean_buf = String::with_capacity(text.len());
-    clean_buf.push_str("# Source: abuse.ch Feodo Tracker Recommended C2 IP Blocklist\n");
-    for line in text.lines() {
-        let trimmed = line.trim();
-        if trimmed.is_empty() || trimmed.starts_with('#') {
-            continue;
-        }
-        if let Ok(ip) = trimmed.parse::<std::net::Ipv4Addr>() {
-            if is_public_ipv4(ip) && parsed_ips.insert(ip) {
-                clean_buf.push_str(&ip.to_string());
-                clean_buf.push('\n');
+    let mut any_ok = false;
+
+    for url in feeds {
+        if let Ok(raw) = https_get_bytes(url, None, 10_000, 4 * 1024 * 1024) {
+            any_ok = true;
+            let text = String::from_utf8_lossy(&raw);
+            for line in text.lines() {
+                let trimmed = line.trim();
+                if trimmed.is_empty() || trimmed.starts_with('#') {
+                    continue;
+                }
+                if let Ok(ip) = trimmed.parse::<std::net::Ipv4Addr>() {
+                    if is_public_ipv4(ip) {
+                        parsed_ips.insert(ip);
+                    }
+                }
             }
         }
+    }
+
+    if !any_ok || parsed_ips.is_empty() {
+        return Err("공개 위협 IP 피드에서 데이터를 불러오지 못했습니다.".to_string());
+    }
+
+    let mut clean_buf = String::with_capacity(parsed_ips.len() * 16 + 128);
+    clean_buf.push_str("# Sources: abuse.ch Feodo Tracker + Emerging Threats Compromised IPs\n");
+    for ip in &parsed_ips {
+        clean_buf.push_str(&ip.to_string());
+        clean_buf.push('\n');
     }
     let count = parsed_ips.len();
     let ts = now_secs();
@@ -4023,15 +4039,16 @@ fn sync_threat_ip_feed_action() -> Result<(usize, u64), String> {
     if let Ok(mut g) = get_threat_ip_db().lock() {
         g.ips = parsed_ips;
         g.updated_ts = ts;
+        g.source = "Feodo + Emerging Threats".to_string();
     }
     push_netsec_event(
         "threat_sync",
         "info",
-        "악성 C2 IP 위협 DB 동기화 완료",
-        &format!("abuse.ch Feodo Tracker 공개 목록 {}개 IP 갱신 완료", count),
+        "악성 IP 감시 DB 동기화 완료",
+        &format!("Feodo + Emerging Threats 공개 차단 목록 {}개 IP 로드 완료", count),
         "ThreatDB",
         0,
-        &format!("{} IPs", count),
+        &format!("DB {}개", count),
         "",
         false,
     );
@@ -15271,12 +15288,28 @@ const INDEX_HTML: &str = r#"<!DOCTYPE html>
       const thBadge = document.getElementById('pos-threat-badge');
       const thSum = document.getElementById('pos-threat-summary');
       const thDet = document.getElementById('pos-threat-detail');
+      const matchedOnPc = (lastNetSecData && Array.isArray(lastNetSecData.connections))
+        ? lastNetSecData.connections.filter(c => c.reason && c.reason.includes('C2/봇넷')).length
+        : 0;
       if (thBadge) {
-        thBadge.textContent = thCnt > 0 ? '활성' : '미동기화';
-        thBadge.className = thCnt > 0 ? 'ns-pill ns-pill-safe' : 'ns-pill ns-pill-muted';
+        if (matchedOnPc > 0) {
+          thBadge.textContent = `탐지 ${matchedOnPc}건`;
+          thBadge.className = 'ns-pill ns-pill-high';
+        } else {
+          thBadge.textContent = thCnt > 0 ? '감시 중' : '미동기화';
+          thBadge.className = thCnt > 0 ? 'ns-pill ns-pill-safe' : 'ns-pill ns-pill-muted';
+        }
       }
-      if (thSum) thSum.textContent = `${fmtNum(thCnt)}개 악성 IP`;
-      if (thDet) thDet.textContent = th.updated_ts ? `최근 갱신: ${formatShortTs(th.updated_ts)}` : '버튼을 눌러 Feodo C2 DB 동기화';
+      if (thSum) {
+        thSum.textContent = thCnt > 0 ? `감시 목록 ${fmtNum(thCnt)}개 로드` : '동기화 필요';
+      }
+      if (thDet) {
+        if (th.updated_ts) {
+          thDet.textContent = `내 PC 일치 ${matchedOnPc}건 · 갱신 ${formatShortTs(th.updated_ts)}`;
+        } else {
+          thDet.textContent = '버튼을 눌러 공개 악성 IP 감시 목록을 내려받으세요';
+        }
+      }
 
       const st = d.startup || {};
       const unsigList = st.unsigned || [];
@@ -15331,7 +15364,7 @@ const INDEX_HTML: &str = r#"<!DOCTYPE html>
       const res = await apiFetch('/api/netsec_sync_threats', { method: 'POST' });
       const data = await res.json();
       if (data && data.ok) {
-        showToast(`Feodo Tracker 악성 C2 IP ${fmtNum(data.count)}개 동기화 완료!`);
+        showToast(`악성 IP 감시 목록 ${fmtNum(data.count)}개 동기화 완료 (Feodo + Emerging Threats)`);
         fetchSecurityPostureNow(false);
         fetchNetSecNow(false);
       } else {
