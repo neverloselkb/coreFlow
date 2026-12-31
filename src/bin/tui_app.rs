@@ -2966,6 +2966,761 @@ fn collect_netsec_snapshot_json() -> String {
     r#"{"ok":true,"total_conns":0,"external_conns":0,"listen_ports":0,"high_risk_count":0,"warn_count":0,"unsigned_ext_count":0,"self_pid":0,"connections":[]}"#.to_string()
 }
 
+// ============================================================================
+// 2단계: 보안 연결 이력 타임라인 + 신규 미서명 접속 감시 + 업로드 급증 탐지 + 방화벽 차단
+// ============================================================================
+
+#[derive(Clone)]
+struct NetSecEvent {
+    id: u64,
+    ts: u64,
+    kind: String,
+    severity: String,
+    title: String,
+    detail: String,
+    proc_name: String,
+    pid: u32,
+    remote: String,
+    exe_path: String,
+}
+
+struct NetSecEventStore {
+    next_id: u64,
+    events: Vec<NetSecEvent>,
+    unread_alerts: u32,
+    latest_alert_seq: u64,
+    latest_alert_msg: String,
+}
+
+#[derive(Clone)]
+struct FwBlockRule {
+    rule_name: String,
+    kind: String,
+    target: String,
+    label: String,
+    created_ts: u64,
+}
+
+fn sanitize_tsv_cell(s: &str) -> String {
+    s.replace(['\t', '\r', '\n'], " ")
+}
+
+fn netsec_events_tsv_path() -> std::path::PathBuf {
+    persistent_config_dir().join("coreflow_netsec_events.tsv")
+}
+
+fn netsec_fw_rules_tsv_path() -> std::path::PathBuf {
+    persistent_config_dir().join("coreflow_fw_blocks.tsv")
+}
+
+fn load_netsec_events_from_disk() -> Vec<NetSecEvent> {
+    let path = netsec_events_tsv_path();
+    let Ok(text) = std::fs::read_to_string(&path) else {
+        return Vec::new();
+    };
+    let mut out = Vec::new();
+    for line in text.lines() {
+        let cols: Vec<&str> = line.split('\t').collect();
+        if cols.len() < 10 {
+            continue;
+        }
+        let id = cols[0].parse::<u64>().unwrap_or(0);
+        let ts = cols[1].parse::<u64>().unwrap_or(0);
+        let pid = cols[7].parse::<u32>().unwrap_or(0);
+        out.push(NetSecEvent {
+            id,
+            ts,
+            kind: cols[2].to_string(),
+            severity: cols[3].to_string(),
+            title: cols[4].to_string(),
+            detail: cols[5].to_string(),
+            proc_name: cols[6].to_string(),
+            pid,
+            remote: cols[8].to_string(),
+            exe_path: cols[9].to_string(),
+        });
+    }
+    if out.len() > 400 {
+        let drain_n = out.len() - 400;
+        out.drain(0..drain_n);
+    }
+    out
+}
+
+fn save_netsec_events_to_disk(events: &[NetSecEvent]) {
+    let path = netsec_events_tsv_path();
+    let mut buf = String::with_capacity(events.len() * 128);
+    for e in events {
+        buf.push_str(&format!(
+            "{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\n",
+            e.id,
+            e.ts,
+            sanitize_tsv_cell(&e.kind),
+            sanitize_tsv_cell(&e.severity),
+            sanitize_tsv_cell(&e.title),
+            sanitize_tsv_cell(&e.detail),
+            sanitize_tsv_cell(&e.proc_name),
+            e.pid,
+            sanitize_tsv_cell(&e.remote),
+            sanitize_tsv_cell(&e.exe_path),
+        ));
+    }
+    let _ = std::fs::write(&path, buf);
+}
+
+fn get_netsec_event_store() -> &'static Mutex<NetSecEventStore> {
+    static STORE: OnceLock<Mutex<NetSecEventStore>> = OnceLock::new();
+    STORE.get_or_init(|| {
+        let events = load_netsec_events_from_disk();
+        let next_id = events.iter().map(|e| e.id).max().unwrap_or(0) + 1;
+        Mutex::new(NetSecEventStore {
+            next_id,
+            events,
+            unread_alerts: 0,
+            latest_alert_seq: 0,
+            latest_alert_msg: String::new(),
+        })
+    })
+}
+
+fn push_netsec_event(
+    kind: &str,
+    severity: &str,
+    title: &str,
+    detail: &str,
+    proc_name: &str,
+    pid: u32,
+    remote: &str,
+    exe_path: &str,
+    raise_toast: bool,
+) {
+    let store = get_netsec_event_store();
+    let snapshot_to_save = if let Ok(mut g) = store.lock() {
+        let id = g.next_id;
+        g.next_id = g.next_id.saturating_add(1);
+        g.events.push(NetSecEvent {
+            id,
+            ts: now_secs(),
+            kind: kind.to_string(),
+            severity: severity.to_string(),
+            title: title.to_string(),
+            detail: detail.to_string(),
+            proc_name: proc_name.to_string(),
+            pid,
+            remote: remote.to_string(),
+            exe_path: exe_path.to_string(),
+        });
+        if g.events.len() > 400 {
+            let drain_n = g.events.len() - 400;
+            g.events.drain(0..drain_n);
+        }
+        if severity == "high" || severity == "warn" {
+            g.unread_alerts = g.unread_alerts.saturating_add(1).min(99);
+            if raise_toast {
+                g.latest_alert_seq = g.latest_alert_seq.saturating_add(1);
+                g.latest_alert_msg = if proc_name.is_empty() {
+                    format!("{}: {}", title, detail)
+                } else {
+                    format!("{}: {} ({})", title, proc_name, remote)
+                };
+            }
+        }
+        Some(g.events.clone())
+    } else {
+        None
+    };
+    if let Some(ev) = snapshot_to_save {
+        save_netsec_events_to_disk(&ev);
+    }
+}
+
+fn get_netsec_alert_summary() -> (u32, u64, String) {
+    if let Ok(g) = get_netsec_event_store().lock() {
+        (g.unread_alerts, g.latest_alert_seq, g.latest_alert_msg.clone())
+    } else {
+        (0, 0, String::new())
+    }
+}
+
+fn ack_netsec_alerts() {
+    if let Ok(mut g) = get_netsec_event_store().lock() {
+        g.unread_alerts = 0;
+    }
+}
+
+fn clear_netsec_events() {
+    if let Ok(mut g) = get_netsec_event_store().lock() {
+        g.events.clear();
+        g.unread_alerts = 0;
+    }
+    let _ = std::fs::remove_file(netsec_events_tsv_path());
+}
+
+fn load_fw_rules_from_disk() -> Vec<FwBlockRule> {
+    let path = netsec_fw_rules_tsv_path();
+    let Ok(text) = std::fs::read_to_string(&path) else {
+        return Vec::new();
+    };
+    let mut out = Vec::new();
+    for line in text.lines() {
+        let cols: Vec<&str> = line.split('\t').collect();
+        if cols.len() < 5 {
+            continue;
+        }
+        let created_ts = cols[4].parse::<u64>().unwrap_or(0);
+        if !cols[0].starts_with("CoreFlow_Block_") {
+            continue;
+        }
+        out.push(FwBlockRule {
+            rule_name: cols[0].to_string(),
+            kind: cols[1].to_string(),
+            target: cols[2].to_string(),
+            label: cols[3].to_string(),
+            created_ts,
+        });
+    }
+    out
+}
+
+fn save_fw_rules_to_disk(rules: &[FwBlockRule]) {
+    let path = netsec_fw_rules_tsv_path();
+    let mut buf = String::with_capacity(rules.len() * 96);
+    for r in rules {
+        buf.push_str(&format!(
+            "{}\t{}\t{}\t{}\t{}\n",
+            sanitize_tsv_cell(&r.rule_name),
+            sanitize_tsv_cell(&r.kind),
+            sanitize_tsv_cell(&r.target),
+            sanitize_tsv_cell(&r.label),
+            r.created_ts,
+        ));
+    }
+    let _ = std::fs::write(&path, buf);
+}
+
+fn get_fw_rule_store() -> &'static Mutex<Vec<FwBlockRule>> {
+    static FW_STORE: OnceLock<Mutex<Vec<FwBlockRule>>> = OnceLock::new();
+    FW_STORE.get_or_init(|| Mutex::new(load_fw_rules_from_disk()))
+}
+
+#[cfg(target_os = "windows")]
+fn run_netsh_firewall_cmd(raw_args: &str) -> Result<bool, String> {
+    // 1차: 현재 권한으로 직접 실행 (관리자 권한 실행 중이면 UAC 없이 즉시 반영)
+    if let Ok(out) = Command::new("netsh.exe")
+        .raw_arg(raw_args)
+        .no_window()
+        .output()
+    {
+        if out.status.success() {
+            return Ok(false);
+        }
+    }
+    // 2차: 일반 사용자 권한인 경우 Windows 표준 UAC(ShellExecuteW "runas")로 안전하게 방화벽 규칙 적용
+    let verb_w = to_wide("runas");
+    let exe_w = to_wide("netsh.exe");
+    let args_w = to_wide(raw_args);
+    let ret = unsafe {
+        ShellExecuteW(
+            0,
+            verb_w.as_ptr(),
+            exe_w.as_ptr(),
+            args_w.as_ptr(),
+            std::ptr::null(),
+            0, // SW_HIDE (표준 UAC 창 이후 netsh 콘솔 깜빡임 방지)
+        )
+    };
+    if ret > 32 {
+        Ok(true)
+    } else {
+        Err("Windows 방화벽 변경 권한(UAC)이 거부되었거나 실행에 실패했습니다.".to_string())
+    }
+}
+
+#[cfg(not(target_os = "windows"))]
+fn run_netsh_firewall_cmd(_raw_args: &str) -> Result<bool, String> {
+    Err("Windows 방화벽 원클릭 차단은 Windows 환경에서만 지원됩니다.".to_string())
+}
+
+fn fw_block_ip_action(ip_str: &str) -> Result<(String, bool), String> {
+    let ip: std::net::Ipv4Addr = ip_str
+        .trim()
+        .parse()
+        .map_err(|_| "유효한 IPv4 주소가 아닙니다.".to_string())?;
+    if !is_public_ipv4(ip) {
+        return Err("로컬/사설 IP는 안전을 위해 차단할 수 없습니다.".to_string());
+    }
+    let clean_ip = ip.to_string();
+    let rule_name = format!("CoreFlow_Block_IP_{}", clean_ip.replace('.', "_"));
+    let args = format!(
+        "advfirewall firewall add rule name=\"{}\" dir=out action=block remoteip={}",
+        rule_name, clean_ip
+    );
+    let used_uac = run_netsh_firewall_cmd(&args)?;
+
+    let to_save = if let Ok(mut rules) = get_fw_rule_store().lock() {
+        if !rules.iter().any(|r| r.rule_name == rule_name) {
+            rules.push(FwBlockRule {
+                rule_name: rule_name.clone(),
+                kind: "ip".to_string(),
+                target: clean_ip.clone(),
+                label: clean_ip.clone(),
+                created_ts: now_secs(),
+            });
+        }
+        Some(rules.clone())
+    } else {
+        None
+    };
+    if let Some(r) = to_save {
+        save_fw_rules_to_disk(&r);
+    }
+
+    push_netsec_event(
+        "fw_block",
+        "info",
+        "방화벽 IP 차단 적용",
+        &format!("원격 IP {} 아웃바운드 차단 규칙 추가", clean_ip),
+        "",
+        0,
+        &clean_ip,
+        "",
+        false,
+    );
+    Ok((rule_name, used_uac))
+}
+
+fn fw_block_app_by_pid_action(pid: u32) -> Result<(String, String, bool), String> {
+    if pid <= 4 || pid == std::process::id() {
+        return Err("시스템 핵심 프로세스나 CoreFlow 자체는 차단할 수 없습니다.".to_string());
+    }
+    let exe_path = get_exe_path_for_pid(pid)
+        .ok_or_else(|| "프로세스의 실행 파일 경로를 확인할 수 없습니다.".to_string())?;
+    let clean_path = exe_path.strip_prefix(r"\\?\").unwrap_or(&exe_path).to_string();
+    if clean_path.contains('"') || clean_path.chars().any(|c| c.is_control()) {
+        return Err("실행 파일 경로에 허용되지 않는 문자가 포함되어 있습니다.".to_string());
+    }
+    let file_name = std::path::Path::new(&clean_path)
+        .file_name()
+        .map(|s| s.to_string_lossy().into_owned())
+        .unwrap_or_else(|| format!("PID_{}", pid));
+    let name_l = file_name.to_ascii_lowercase();
+    if matches!(
+        name_l.as_str(),
+        "svchost.exe"
+            | "lsass.exe"
+            | "csrss.exe"
+            | "wininit.exe"
+            | "services.exe"
+            | "explorer.exe"
+            | "dwm.exe"
+            | "smss.exe"
+            | "system"
+    ) {
+        return Err(format!(
+            "Windows 핵심 프로세스({})는 네트워크 장애 방지를 위해 앱 단위 차단이 제한됩니다.",
+            file_name
+        ));
+    }
+
+    let safe_tag: String = file_name
+        .chars()
+        .filter(|c| c.is_ascii_alphanumeric() || *c == '_' || *c == '-')
+        .take(24)
+        .collect();
+    let short_hash = &sha256_hex(clean_path.to_ascii_lowercase().as_bytes())[..8];
+    let rule_name = format!("CoreFlow_Block_App_{}_{}", safe_tag, short_hash);
+    let args = format!(
+        "advfirewall firewall add rule name=\"{}\" dir=out action=block program=\"{}\"",
+        rule_name, clean_path
+    );
+    let used_uac = run_netsh_firewall_cmd(&args)?;
+
+    let to_save = if let Ok(mut rules) = get_fw_rule_store().lock() {
+        if !rules.iter().any(|r| r.rule_name == rule_name) {
+            rules.push(FwBlockRule {
+                rule_name: rule_name.clone(),
+                kind: "app".to_string(),
+                target: clean_path.clone(),
+                label: file_name.clone(),
+                created_ts: now_secs(),
+            });
+        }
+        Some(rules.clone())
+    } else {
+        None
+    };
+    if let Some(r) = to_save {
+        save_fw_rules_to_disk(&r);
+    }
+
+    push_netsec_event(
+        "fw_block",
+        "info",
+        "방화벽 앱 차단 적용",
+        &format!("{} 아웃바운드 통신 차단 규칙 추가", file_name),
+        &file_name,
+        pid,
+        "ALL",
+        &clean_path,
+        false,
+    );
+    Ok((rule_name, file_name, used_uac))
+}
+
+fn fw_unblock_rule_action(rule_name: &str) -> Result<bool, String> {
+    let clean_name = rule_name.trim();
+    if !clean_name.starts_with("CoreFlow_Block_")
+        || clean_name.len() > 96
+        || !clean_name
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '-')
+    {
+        return Err("CoreFlow가 생성한 유효한 방화벽 규칙 이름이 아닙니다.".to_string());
+    }
+    let args = format!("advfirewall firewall delete rule name=\"{}\"", clean_name);
+    let used_uac = run_netsh_firewall_cmd(&args)?;
+
+    let removed_label = if let Ok(mut rules) = get_fw_rule_store().lock() {
+        let lbl = rules
+            .iter()
+            .find(|r| r.rule_name == clean_name)
+            .map(|r| r.label.clone())
+            .unwrap_or_else(|| clean_name.to_string());
+        rules.retain(|r| r.rule_name != clean_name);
+        save_fw_rules_to_disk(&rules);
+        lbl
+    } else {
+        clean_name.to_string()
+    };
+
+    push_netsec_event(
+        "fw_unblock",
+        "info",
+        "방화벽 차단 해제",
+        &format!("규칙 {} ({}) 삭제 완료", removed_label, clean_name),
+        "",
+        0,
+        &removed_label,
+        "",
+        false,
+    );
+    Ok(used_uac)
+}
+
+fn build_netsec_events_and_rules_json() -> String {
+    let (unread, events) = if let Ok(g) = get_netsec_event_store().lock() {
+        (g.unread_alerts, g.events.clone())
+    } else {
+        (0, Vec::new())
+    };
+    let rules = if let Ok(g) = get_fw_rule_store().lock() {
+        g.clone()
+    } else {
+        Vec::new()
+    };
+
+    let mut out = String::with_capacity(2048 + events.len() * 192 + rules.len() * 128);
+    out.push_str(&format!(r#"{{"ok":true,"unread":{},"rules":["#, unread));
+    for (idx, r) in rules.iter().rev().enumerate() {
+        if idx > 0 {
+            out.push(',');
+        }
+        out.push_str(&format!(
+            r#"{{"rule_name":"{}","kind":"{}","target":"{}","label":"{}","created_ts":{}}}"#,
+            json_escape(&r.rule_name),
+            json_escape(&r.kind),
+            json_escape(&r.target),
+            json_escape(&r.label),
+            r.created_ts
+        ));
+    }
+    out.push_str(r#"],"events":["#);
+    for (idx, e) in events.iter().rev().take(250).enumerate() {
+        if idx > 0 {
+            out.push(',');
+        }
+        out.push_str(&format!(
+            r#"{{"id":{},"ts":{},"kind":"{}","severity":"{}","title":"{}","detail":"{}","proc_name":"{}","pid":{},"remote":"{}","exe_path":"{}"}}"#,
+            e.id,
+            e.ts,
+            json_escape(&e.kind),
+            json_escape(&e.severity),
+            json_escape(&e.title),
+            json_escape(&e.detail),
+            json_escape(&e.proc_name),
+            e.pid,
+            json_escape(&e.remote),
+            json_escape(&e.exe_path)
+        ));
+    }
+    out.push_str("]}");
+    out
+}
+
+/// 백그라운드 비정상 대량 업로드(데이터 유출 의심) 감지 (연속 5초간 >= 8.0 MB/s, 5분 쿨다운)
+fn check_netsec_upload_spike(net_tx_mb_s: f64) {
+    struct SpikeState {
+        streak: u32,
+        peak_mb_s: f64,
+        last_alert: Option<Instant>,
+    }
+    static SPIKE: OnceLock<Mutex<SpikeState>> = OnceLock::new();
+    let st = SPIKE.get_or_init(|| {
+        Mutex::new(SpikeState {
+            streak: 0,
+            peak_mb_s: 0.0,
+            last_alert: None,
+        })
+    });
+    let triggered_peak = if let Ok(mut g) = st.lock() {
+        if net_tx_mb_s >= 8.0 {
+            g.streak = g.streak.saturating_add(1);
+            if net_tx_mb_s > g.peak_mb_s {
+                g.peak_mb_s = net_tx_mb_s;
+            }
+            let cooled = g
+                .last_alert
+                .map_or(true, |t| t.elapsed() >= Duration::from_secs(300));
+            if g.streak >= 15 && cooled {
+                g.last_alert = Some(Instant::now());
+                let pk = g.peak_mb_s;
+                g.streak = 0;
+                g.peak_mb_s = 0.0;
+                Some(pk)
+            } else {
+                None
+            }
+        } else {
+            g.streak = 0;
+            g.peak_mb_s = 0.0;
+            None
+        }
+    } else {
+        None
+    };
+
+    if let Some(peak) = triggered_peak {
+        push_netsec_event(
+            "upload_spike",
+            "warn",
+            "비정상 대량 업로드 감지",
+            &format!(
+                "5초 이상 지속적인 고속 업로드 발생 (최고 {:.1} MB/s · {:.0} Mbps) — 외부 연결 프로세스를 점검하세요",
+                peak,
+                peak * 8.0
+            ),
+            "Network TX",
+            0,
+            &format!("{:.1} MB/s", peak),
+            "",
+            true,
+        );
+    }
+}
+
+/// 백그라운드 경량 보안 감시 스레드: 신규 미서명·고위험 외부 접속을 3초 주기로 자동 포착
+#[cfg(target_os = "windows")]
+fn spawn_netsec_watcher() {
+    thread::spawn(|| {
+        // 시작 직후 초기 부팅 안정화 대기
+        thread::sleep(Duration::from_secs(4));
+        let mut seen_ext: HashSet<(String, String)> = HashSet::new();
+        let mut signed_app_last_log: HashMap<String, Instant> = HashMap::new();
+        let mut baseline_ready = false;
+
+        const AF_INET: u32 = 2;
+        const TCP_TABLE_OWNER_PID_ALL: u32 = 5;
+        const MIB_TCP_STATE_ESTAB: u32 = 5;
+
+        loop {
+            let mut tcp_size: u32 = 0;
+            unsafe {
+                GetExtendedTcpTable(
+                    std::ptr::null_mut(),
+                    &mut tcp_size,
+                    0,
+                    AF_INET,
+                    TCP_TABLE_OWNER_PID_ALL,
+                    0,
+                );
+            }
+            if tcp_size > 0 {
+                let mut buf = vec![0u8; tcp_size as usize];
+                let ret = unsafe {
+                    GetExtendedTcpTable(
+                        buf.as_mut_ptr() as *mut _,
+                        &mut tcp_size,
+                        0,
+                        AF_INET,
+                        TCP_TABLE_OWNER_PID_ALL,
+                        0,
+                    )
+                };
+                if ret == 0 && buf.len() >= 4 {
+                    let count = u32::from_ne_bytes([buf[0], buf[1], buf[2], buf[3]]) as usize;
+                    let mut new_candidates: Vec<(u32, std::net::Ipv4Addr, u16, std::net::Ipv4Addr, u16)> =
+                        Vec::new();
+                    let mut active_pids: HashSet<u32> = HashSet::new();
+
+                    for i in 0..count {
+                        let base = 4 + i * 24;
+                        if base + 24 > buf.len() {
+                            break;
+                        }
+                        let state = u32::from_ne_bytes([
+                            buf[base],
+                            buf[base + 1],
+                            buf[base + 2],
+                            buf[base + 3],
+                        ]);
+                        if state != MIB_TCP_STATE_ESTAB {
+                            continue;
+                        }
+                        let remote_ip = std::net::Ipv4Addr::from([
+                            buf[base + 12],
+                            buf[base + 13],
+                            buf[base + 14],
+                            buf[base + 15],
+                        ]);
+                        if !is_public_ipv4(remote_ip) {
+                            continue;
+                        }
+                        let local_ip = std::net::Ipv4Addr::from([
+                            buf[base + 4],
+                            buf[base + 5],
+                            buf[base + 6],
+                            buf[base + 7],
+                        ]);
+                        let local_port =
+                            u16::from_be(u16::from_ne_bytes([buf[base + 8], buf[base + 9]]));
+                        let remote_port =
+                            u16::from_be(u16::from_ne_bytes([buf[base + 16], buf[base + 17]]));
+                        let pid = u32::from_ne_bytes([
+                            buf[base + 20],
+                            buf[base + 21],
+                            buf[base + 22],
+                            buf[base + 23],
+                        ]);
+                        if pid <= 4 || pid == std::process::id() {
+                            continue;
+                        }
+                        active_pids.insert(pid);
+                        new_candidates.push((pid, local_ip, local_port, remote_ip, remote_port));
+                    }
+
+                    if !new_candidates.is_empty() {
+                        let pid_vec: Vec<sysinfo::Pid> =
+                            active_pids.iter().map(|&p| sysinfo::Pid::from_u32(p)).collect();
+                        let mut sys = System::new();
+                        sys.refresh_processes_specifics(
+                            sysinfo::ProcessesToUpdate::Some(&pid_vec),
+                            false,
+                            sysinfo::ProcessRefreshKind::nothing()
+                                .with_exe(sysinfo::UpdateKind::OnlyIfNotSet),
+                        );
+
+                        for (pid, local_ip, local_port, remote_ip, remote_port) in new_candidates {
+                            let Some(proc_ref) = sys.process(sysinfo::Pid::from_u32(pid)) else {
+                                continue;
+                            };
+                            let pname = proc_ref.name().to_string_lossy().into_owned();
+                            let pexe = proc_ref
+                                .exe()
+                                .map(|e| e.to_string_lossy().into_owned())
+                                .unwrap_or_default();
+                            let app_key = if !pexe.is_empty() {
+                                pexe.to_ascii_lowercase()
+                            } else {
+                                pname.to_ascii_lowercase()
+                            };
+                            let ip_str = remote_ip.to_string();
+                            if !seen_ext.insert((app_key.clone(), ip_str.clone())) {
+                                continue;
+                            }
+                            if !baseline_ready {
+                                continue;
+                            }
+                            let sig = if pexe.is_empty() {
+                                "unknown"
+                            } else {
+                                verify_executable_signature(&pexe)
+                            };
+                            let (risk, reason) = assess_netsec_risk(
+                                "TCP",
+                                pid,
+                                &pname,
+                                &pexe,
+                                sig,
+                                local_ip,
+                                local_port,
+                                remote_ip,
+                                remote_port,
+                                "ESTABLISHED",
+                            );
+                            let remote_full = format!("{}:{}", ip_str, remote_port);
+                            if risk == "high" {
+                                push_netsec_event(
+                                    "high_risk",
+                                    "high",
+                                    "고위험 외부 접속 탐지",
+                                    reason,
+                                    &pname,
+                                    pid,
+                                    &remote_full,
+                                    &pexe,
+                                    true,
+                                );
+                            } else if sig == "unsigned" || sig == "invalid" {
+                                push_netsec_event(
+                                    "new_unsigned",
+                                    "warn",
+                                    "신규 미서명 프로그램 외부 접속",
+                                    if reason.is_empty() {
+                                        "미서명 실행 파일이 외부 서버와 최초 연결을 수립했습니다."
+                                    } else {
+                                        reason
+                                    },
+                                    &pname,
+                                    pid,
+                                    &remote_full,
+                                    &pexe,
+                                    true,
+                                );
+                            } else {
+                                let should_log = signed_app_last_log
+                                    .get(&app_key)
+                                    .map_or(true, |t| t.elapsed() >= Duration::from_secs(600));
+                                if should_log {
+                                    signed_app_last_log.insert(app_key, Instant::now());
+                                    push_netsec_event(
+                                        "new_external",
+                                        "info",
+                                        "신규 외부 접속 기록",
+                                        "서명된 프로그램의 새 외부 서버 연결",
+                                        &pname,
+                                        pid,
+                                        &remote_full,
+                                        &pexe,
+                                        false,
+                                    );
+                                }
+                            }
+                        }
+                    }
+                    baseline_ready = true;
+                    if seen_ext.len() > 2048 {
+                        seen_ext.clear();
+                    }
+                }
+            }
+            thread::sleep(Duration::from_secs(3));
+        }
+    });
+}
+
+#[cfg(not(target_os = "windows"))]
+fn spawn_netsec_watcher() {}
+
 #[cfg(target_os = "windows")]
 /// Windows ICMP API를 활용한 순수 왕복 지연시간(RTT) 측정
 fn icmp_ping(ip: std::net::Ipv4Addr, timeout_ms: u32) -> Option<f64> {
@@ -4581,6 +5336,7 @@ impl StatsCollector {
 
         let net_rx_mb_s = (total_rx_delta as f64 / dt_secs) / 1_048_576.0;
         let net_tx_mb_s = (total_tx_delta as f64 / dt_secs) / 1_048_576.0;
+        check_netsec_upload_spike(net_tx_mb_s);
         let net_rx_mbps = net_rx_mb_s * 8.0;
         let net_tx_mbps = net_tx_mb_s * 8.0;
         let net_rx_total_gb = total_rx_cum as f64 / 1_073_741_824.0;
@@ -5016,8 +5772,9 @@ impl StatsCollector {
             0.0
         };
 
+        let (netsec_unread, netsec_alert_seq, netsec_alert_msg) = get_netsec_alert_summary();
         let new_json = format!(
-            r#"{{"cpu":{:.1},"cpu_temp_c":{},"cores":[{}],"total_mem":{},"used_mem":{},"total_swap":{},"used_swap":{},"uptime":{},"cpu_brand":"{}","os_name":"{}","user_name":"{}","startup_enabled":{},"theme":{{"is_light":{},"accent":"{}","accent_rgb":"{}"}},"gpu":{{"name":"{}","usage":{:.1},"vram_used_mb":{:.0},"vram_total_mb":{:.0},"temp_c":{:.1},"power_w":{:.1},"clock_mhz":{}}},"net":{{"rx_mb_s":{:.3},"tx_mb_s":{:.3},"rx_mbps":{:.2},"tx_mbps":{:.2},"rx_total_gb":{:.2},"tx_total_gb":{:.2},"iface":"{}","ping_ms":{:.1},"jitter_ms":{:.1},"online":{},"ping_target":"{}","is_game_ping":{},"game_server_ip":"{}","game_server_port":{},"interfaces":[{}]}},"disk_io":{{"read_mb_s":{:.2},"write_mb_s":{:.2}}},"disks":[{}],"game":{{"active":{},"name":"{}","exe":"{}","pid":{},"cpu":{:.1},"mem_mb":{:.1},"run_secs":{},"session_id":"{}","fps":{:.1},"frame_ms":{:.2},"low_1pct_fps":{:.1}}},"game_logs":[{}],"processes":[{}]}}"#,
+            r#"{{"cpu":{:.1},"cpu_temp_c":{},"cores":[{}],"total_mem":{},"used_mem":{},"total_swap":{},"used_swap":{},"uptime":{},"cpu_brand":"{}","os_name":"{}","user_name":"{}","startup_enabled":{},"theme":{{"is_light":{},"accent":"{}","accent_rgb":"{}"}},"gpu":{{"name":"{}","usage":{:.1},"vram_used_mb":{:.0},"vram_total_mb":{:.0},"temp_c":{:.1},"power_w":{:.1},"clock_mhz":{}}},"net":{{"rx_mb_s":{:.3},"tx_mb_s":{:.3},"rx_mbps":{:.2},"tx_mbps":{:.2},"rx_total_gb":{:.2},"tx_total_gb":{:.2},"iface":"{}","ping_ms":{:.1},"jitter_ms":{:.1},"online":{},"ping_target":"{}","is_game_ping":{},"game_server_ip":"{}","game_server_port":{},"interfaces":[{}]}},"netsec_alert":{{"unread":{},"seq":{},"msg":"{}"}},"disk_io":{{"read_mb_s":{:.2},"write_mb_s":{:.2}}},"disks":[{}],"game":{{"active":{},"name":"{}","exe":"{}","pid":{},"cpu":{:.1},"mem_mb":{:.1},"run_secs":{},"session_id":"{}","fps":{:.1},"frame_ms":{:.2},"low_1pct_fps":{:.1}}},"game_logs":[{}],"processes":[{}]}}"#,
             global_cpu,
             cpu_temp_json,
             cpus.join(","),
@@ -5055,6 +5812,9 @@ impl StatsCollector {
             json_escape(&ping_data.game_server_ip),
             ping_data.game_server_port,
             ifaces_json.join(","),
+            netsec_unread,
+            netsec_alert_seq,
+            json_escape(&netsec_alert_msg),
             disk_read_mb_s,
             disk_write_mb_s,
             disks_json.join(","),
@@ -6823,6 +7583,84 @@ fn handle_client(
             json
         );
         let _ = stream.write_all(resp.as_bytes());
+    } else if first_line.starts_with("GET /api/netsec_events") {
+        let resp_json = build_netsec_events_and_rules_json();
+        let resp = format!(
+            "HTTP/1.1 200 OK\r\nContent-Type: application/json; charset=utf-8\r\nX-Content-Type-Options: nosniff\r\nCache-Control: no-store\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+            resp_json.len(),
+            resp_json
+        );
+        let _ = stream.write_all(resp.as_bytes());
+    } else if first_line.starts_with("POST /api/netsec_ack") {
+        ack_netsec_alerts();
+        let body = r#"{"ok":true}"#;
+        let resp = format!(
+            "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nX-Content-Type-Options: nosniff\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+            body.len(),
+            body
+        );
+        let _ = stream.write_all(resp.as_bytes());
+    } else if first_line.starts_with("POST /api/netsec_clear_events") {
+        clear_netsec_events();
+        let body = r#"{"ok":true}"#;
+        let resp = format!(
+            "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nX-Content-Type-Options: nosniff\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+            body.len(),
+            body
+        );
+        let _ = stream.write_all(resp.as_bytes());
+    } else if first_line.starts_with("POST /api/fw_block_ip") {
+        let ip_q = parse_query_str(&first_line, "ip")
+            .map(|v| url_decode(&v))
+            .unwrap_or_default();
+        let resp_json = match fw_block_ip_action(&ip_q) {
+            Ok((rule_name, used_uac)) => format!(
+                r#"{{"ok":true,"rule_name":"{}","uac":{}}}"#,
+                json_escape(&rule_name),
+                used_uac
+            ),
+            Err(e) => format!(r#"{{"ok":false,"error":"{}"}}"#, json_escape(&e)),
+        };
+        let resp = format!(
+            "HTTP/1.1 200 OK\r\nContent-Type: application/json; charset=utf-8\r\nX-Content-Type-Options: nosniff\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+            resp_json.len(),
+            resp_json
+        );
+        let _ = stream.write_all(resp.as_bytes());
+    } else if first_line.starts_with("POST /api/fw_block_app") {
+        let resp_json = if let Some(pid) = parse_query_u32(&first_line, "pid") {
+            match fw_block_app_by_pid_action(pid) {
+                Ok((rule_name, label, used_uac)) => format!(
+                    r#"{{"ok":true,"rule_name":"{}","label":"{}","uac":{}}}"#,
+                    json_escape(&rule_name),
+                    json_escape(&label),
+                    used_uac
+                ),
+                Err(e) => format!(r#"{{"ok":false,"error":"{}"}}"#, json_escape(&e)),
+            }
+        } else {
+            r#"{"ok":false,"error":"잘못된 PID 요청입니다."}"#.to_string()
+        };
+        let resp = format!(
+            "HTTP/1.1 200 OK\r\nContent-Type: application/json; charset=utf-8\r\nX-Content-Type-Options: nosniff\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+            resp_json.len(),
+            resp_json
+        );
+        let _ = stream.write_all(resp.as_bytes());
+    } else if first_line.starts_with("POST /api/fw_unblock") {
+        let rule_q = parse_query_str(&first_line, "name")
+            .map(|v| url_decode(&v))
+            .unwrap_or_default();
+        let resp_json = match fw_unblock_rule_action(&rule_q) {
+            Ok(used_uac) => format!(r#"{{"ok":true,"uac":{}}}"#, used_uac),
+            Err(e) => format!(r#"{{"ok":false,"error":"{}"}}"#, json_escape(&e)),
+        };
+        let resp = format!(
+            "HTTP/1.1 200 OK\r\nContent-Type: application/json; charset=utf-8\r\nX-Content-Type-Options: nosniff\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+            resp_json.len(),
+            resp_json
+        );
+        let _ = stream.write_all(resp.as_bytes());
     } else if first_line.starts_with("GET /api/netsec_hash") {
         let resp_json = if let Some(pid) = parse_query_u32(&first_line, "pid") {
             if let Some(exe_path) = get_exe_path_for_pid(pid) {
@@ -7507,6 +8345,7 @@ fn run_worker(restarted: bool) {
     let ping_state = Arc::new(Mutex::new(PingMetrics::default()));
     let active_game_target = Arc::new(Mutex::new((0u32, String::new())));
     spawn_ping_monitor(Arc::clone(&ping_state), Arc::clone(&active_game_target));
+    spawn_netsec_watcher();
 
     let initial_theme = query_windows_theme();
     let theme_state = Arc::new(Mutex::new(initial_theme));
@@ -10259,6 +11098,7 @@ const INDEX_HTML: &str = r#"<!DOCTYPE html>
           <path d="M3 5v14c0 1.66 4 3 9 3s9-1.34 9-3V5"></path>
         </svg>
         <span>네트워크 · 디스크</span>
+        <span class="ns-pill ns-pill-high hidden" id="chan-netdisk-alert-badge" style="margin-left:auto; padding:1px 6px; font-size:10px;">0</span>
       </div>
       <div class="channel-item" id="chan-gamelog" onclick="switchTab('gamelog')">
         <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-linecap="round" stroke-linejoin="round">
@@ -10945,12 +11785,16 @@ const INDEX_HTML: &str = r#"<!DOCTYPE html>
           </div>
         </div>
 
-        <!-- 하단 뷰 전환 바: 네트워크 보안 모니터 / 드라이브 · 디스크 I/O -->
+        <!-- 하단 뷰 전환 바: 네트워크 보안 모니터 / 연결 이력 · 방화벽 / 드라이브 · 디스크 I/O -->
         <div class="nd-subtab-bar">
           <div class="nd-subtab-group">
             <button class="nd-subtab-btn active" id="nd-subtab-security" onclick="switchNetDiskSubTab('security')">
               <span>네트워크 보안 모니터</span>
               <span class="ns-pill ns-pill-safe" id="nd-subtab-sec-badge">점검 중</span>
+            </button>
+            <button class="nd-subtab-btn" id="nd-subtab-events" onclick="switchNetDiskSubTab('events')">
+              <span>연결 이력 · 방화벽</span>
+              <span class="ns-pill ns-pill-muted" id="nd-subtab-ev-badge">0</span>
             </button>
             <button class="nd-subtab-btn" id="nd-subtab-disk" onclick="switchNetDiskSubTab('disk')">
               <span>로컬 드라이브 · 디스크 I/O</span>
@@ -10983,13 +11827,13 @@ const INDEX_HTML: &str = r#"<!DOCTYPE html>
             <table>
               <thead>
                 <tr>
-                  <th style="cursor:default; width: 128px;">위험도</th>
+                  <th style="cursor:default; width: 124px;">위험도</th>
                   <th style="cursor:default;">프로세스 · 실행 경로</th>
-                  <th style="cursor:default; width: 82px;">서명</th>
-                  <th style="cursor:default; width: 112px;">프로토콜 · 상태</th>
-                  <th style="cursor:default; width: 148px;">로컬 주소</th>
-                  <th style="cursor:default; width: 152px;">원격 주소</th>
-                  <th style="cursor:default; width: 196px;">즉각 대응</th>
+                  <th style="cursor:default; width: 78px;">서명</th>
+                  <th style="cursor:default; width: 108px;">프로토콜 · 상태</th>
+                  <th style="cursor:default; width: 142px;">로컬 주소</th>
+                  <th style="cursor:default; width: 148px;">원격 주소</th>
+                  <th style="cursor:default; width: 276px;">즉각 대응 · 방화벽</th>
                 </tr>
               </thead>
               <tbody id="ns-conns-tbody">
@@ -10999,7 +11843,68 @@ const INDEX_HTML: &str = r#"<!DOCTYPE html>
           </div>
         </div>
 
-        <!-- 하단 뷰 B: 좌측 로컬 드라이브 용량 보드 / 우측 디스크 I/O 상위 프로세스 & 네트워크 인터페이스 -->
+        <!-- 하단 뷰 B: 2단계 연결 이력 타임라인 & Windows 방화벽 차단 규칙 관리 -->
+        <div class="grid-main hidden" id="nd-panel-events" style="grid-template-columns: minmax(0, 0.9fr) minmax(0, 1.35fr);">
+          <!-- 좌측: CoreFlow 방화벽 차단 규칙 목록 -->
+          <div class="card" style="min-height: 0; height: 100%;">
+            <div class="card-header">
+              <div class="card-title">Windows 방화벽 차단 규칙</div>
+              <span class="badge" id="ns-fw-count-badge">0개 차단 중</span>
+            </div>
+            <div style="font-size: 12px; color: var(--text-muted); line-height: 1.45;">
+              네트워크 보안 모니터에서 <strong>IP 차단</strong> 또는 <strong>앱 차단</strong>을 누르면 Windows 방화벽 아웃바운드 차단 규칙이 즉시 등록되며, 여기서 원클릭으로 해제할 수 있습니다.
+            </div>
+            <div class="table-wrap" style="flex: 1 1 0; min-height: 0;">
+              <table>
+                <thead>
+                  <tr>
+                    <th style="cursor:default; width: 58px;">구분</th>
+                    <th style="cursor:default;">차단 대상</th>
+                    <th style="cursor:default; width: 92px;">등록 시각</th>
+                    <th style="cursor:default; width: 78px;">관리</th>
+                  </tr>
+                </thead>
+                <tbody id="ns-fw-rules-tbody">
+                  <tr><td colspan="4" style="text-align:center; padding: 24px; color: var(--text-muted);">차단된 방화벽 규칙이 없습니다.</td></tr>
+                </tbody>
+              </table>
+            </div>
+          </div>
+
+          <!-- 우측: 실시간 보안 이벤트 및 연결 이력 타임라인 -->
+          <div class="card" style="min-height: 0; height: 100%;">
+            <div class="card-header">
+              <div class="card-title">보안 이벤트 · 연결 이력 타임라인</div>
+              <div style="display:flex; align-items:center; gap:6px;">
+                <button class="btn secondary" onclick="fetchNetSecEventsNow(true)" style="padding: 4px 10px; font-size: 11px;">새로고침</button>
+                <button class="btn ghost" onclick="clearNetSecEventsAction()" style="padding: 4px 10px; font-size: 11px;">이력 비우기</button>
+              </div>
+            </div>
+            <div class="ns-filter-pills">
+              <button class="ns-filter-btn active" id="nsev-flt-all" onclick="setNetSecEventFilter('all')">전체</button>
+              <button class="ns-filter-btn" id="nsev-flt-alert" onclick="setNetSecEventFilter('alert')">위험 · 경고</button>
+              <button class="ns-filter-btn" id="nsev-flt-conn" onclick="setNetSecEventFilter('conn')">신규 접속</button>
+              <button class="ns-filter-btn" id="nsev-flt-fw" onclick="setNetSecEventFilter('fw')">방화벽 조치</button>
+            </div>
+            <div class="table-wrap" style="flex: 1 1 0; min-height: 0;">
+              <table>
+                <thead>
+                  <tr>
+                    <th style="cursor:default; width: 96px;">시각</th>
+                    <th style="cursor:default; width: 72px;">등급</th>
+                    <th style="cursor:default;">이벤트 내용</th>
+                    <th style="cursor:default; width: 155px;">대상 · 원격</th>
+                  </tr>
+                </thead>
+                <tbody id="ns-events-tbody">
+                  <tr><td colspan="4" style="text-align:center; padding: 24px; color: var(--text-muted);">기록된 보안 이벤트가 아직 없습니다. 신규 미서명 접속이나 업로드 급증이 감지되면 자동 기록됩니다.</td></tr>
+                </tbody>
+              </table>
+            </div>
+          </div>
+        </div>
+
+        <!-- 하단 뷰 C: 좌측 로컬 드라이브 용량 보드 / 우측 디스크 I/O 상위 프로세스 & 네트워크 인터페이스 -->
         <div class="grid-main hidden" id="nd-panel-disk" style="grid-template-columns: minmax(0, 1.05fr) minmax(0, 1.2fr);">
           <!-- 좌측: 드라이브별 용량 및 상태 -->
           <div class="card" style="min-height: 0; height: 100%;">
@@ -12085,6 +12990,7 @@ const INDEX_HTML: &str = r#"<!DOCTYPE html>
     applyDashboardViewMode();
     if (lastStatsData) {
       updateGridMetricsUI(lastStatsData);
+      handleNetSecLiveAlert(d.netsec_alert);
     }
     showToast(currentDashboardViewMode === 'grid' ? '🔢 수치 그리드 화면 모드로 전환되었습니다.' : '📊 차트 그래프 화면 모드로 전환되었습니다.');
   }
@@ -13099,22 +14005,33 @@ const INDEX_HTML: &str = r#"<!DOCTYPE html>
   // ==================== 실시간 네트워크 보안 모니터 (1단계: TCP/UDP · 서명 검증 · 위험 탐지) ====================
   let activeNetDiskSubTab = 'security';
   let activeNetSecFilter = 'all';
+  let activeNetSecEventFilter = 'all';
   let lastNetSecData = null;
+  let lastNetSecEventsData = null;
   let netSecPollTimer = null;
   let netSecInFlight = false;
+  let lastSeenNetSecAlertSeq = -1;
 
   function switchNetDiskSubTab(sub) {
-    activeNetDiskSubTab = sub === 'disk' ? 'disk' : 'security';
+    activeNetDiskSubTab = (sub === 'disk' || sub === 'events') ? sub : 'security';
     const btnSec = document.getElementById('nd-subtab-security');
+    const btnEv = document.getElementById('nd-subtab-events');
     const btnDisk = document.getElementById('nd-subtab-disk');
     const panelSec = document.getElementById('nd-panel-security');
+    const panelEv = document.getElementById('nd-panel-events');
     const panelDisk = document.getElementById('nd-panel-disk');
     if (btnSec) btnSec.classList.toggle('active', activeNetDiskSubTab === 'security');
+    if (btnEv) btnEv.classList.toggle('active', activeNetDiskSubTab === 'events');
     if (btnDisk) btnDisk.classList.toggle('active', activeNetDiskSubTab === 'disk');
     if (panelSec) panelSec.classList.toggle('hidden', activeNetDiskSubTab !== 'security');
+    if (panelEv) panelEv.classList.toggle('hidden', activeNetDiskSubTab !== 'events');
     if (panelDisk) panelDisk.classList.toggle('hidden', activeNetDiskSubTab !== 'disk');
     if (activeNetDiskSubTab === 'security') {
       fetchNetSecNow(false);
+    } else if (activeNetDiskSubTab === 'events') {
+      fetchNetSecEventsNow(false);
+      apiFetch('/api/netsec_ack', { method: 'POST' }).catch(() => {});
+      updateNetSecUnreadBadges(0);
     }
   }
 
@@ -13127,12 +14044,26 @@ const INDEX_HTML: &str = r#"<!DOCTYPE html>
     renderNetSecTable();
   }
 
+  function setNetSecEventFilter(flt) {
+    activeNetSecEventFilter = flt;
+    ['all', 'alert', 'conn', 'fw'].forEach(k => {
+      const btn = document.getElementById('nsev-flt-' + k);
+      if (btn) btn.classList.toggle('active', k === flt);
+    });
+    renderNetSecEventsAndRules();
+  }
+
   function startNetSecPolling() {
     fetchNetSecNow(false);
+    fetchNetSecEventsNow(false);
     if (!netSecPollTimer) {
       netSecPollTimer = setInterval(() => {
         if (activeMainTab === 'netdisk') {
-          fetchNetSecNow(false);
+          if (activeNetDiskSubTab === 'security') {
+            fetchNetSecNow(false);
+          } else if (activeNetDiskSubTab === 'events') {
+            fetchNetSecEventsNow(false);
+          }
         }
       }, 2000);
     }
@@ -13251,10 +14182,14 @@ const INDEX_HTML: &str = r#"<!DOCTYPE html>
       const acts = [];
       if (c.is_external) {
         acts.push(`<button class="ns-act-btn" onclick="openVtIp('${escapeJsStr(c.remote_ip)}')" title="VirusTotal에서 원격 IP 평판 조회">VT IP</button>`);
+        acts.push(`<button class="ns-act-btn danger" onclick="blockIpWithFirewall('${escapeJsStr(c.remote_ip)}')" title="Windows 방화벽에서 이 원격 IP 아웃바운드 차단">IP차단</button>`);
       }
       if (hasPath) {
-        acts.push(`<button class="ns-act-btn" onclick="openVtFileByPid(${c.pid}, '${escapeJsStr(c.name)}')" title="실행 파일 SHA-256 해시로 VirusTotal 조회">VT 파일</button>`);
+        acts.push(`<button class="ns-act-btn" onclick="openVtFileByPid(${c.pid}, '${escapeJsStr(c.name)}')" title="실행 파일 SHA-256 해시로 VirusTotal 조회">VT파일</button>`);
         acts.push(`<button class="ns-act-btn" onclick="openFileLocationByPid(${c.pid})" title="탐색기에서 실행 파일 위치 열기">폴더</button>`);
+      }
+      if (canKill && hasPath) {
+        acts.push(`<button class="ns-act-btn danger" onclick="blockAppWithFirewall(${c.pid}, '${escapeJsStr(c.name)}')" title="Windows 방화벽에서 이 프로그램의 외부 통신 차단">앱차단</button>`);
       }
       if (canKill) {
         acts.push(`<button class="ns-act-btn danger" onclick="killNetSecProc(${c.pid}, '${escapeJsStr(c.name)}')" title="프로세스 강제 종료">종료</button>`);
@@ -13392,6 +14327,206 @@ const INDEX_HTML: &str = r#"<!DOCTYPE html>
       }
     } catch (e) {
       showToast('프로세스 종료 요청에 실패했습니다.');
+    }
+  }
+
+  function updateNetSecUnreadBadges(unread) {
+    const sideBadge = document.getElementById('chan-netdisk-alert-badge');
+    const subBadge = document.getElementById('nd-subtab-ev-badge');
+    const cnt = Number(unread || 0);
+    if (sideBadge) {
+      sideBadge.textContent = cnt > 99 ? '99+' : String(cnt);
+      sideBadge.classList.toggle('hidden', cnt <= 0);
+    }
+    if (subBadge) {
+      if (cnt > 0) {
+        subBadge.textContent = `새 알림 ${cnt}`;
+        subBadge.className = 'ns-pill ns-pill-high';
+      } else {
+        const ruleCnt = lastNetSecEventsData && Array.isArray(lastNetSecEventsData.rules)
+          ? lastNetSecEventsData.rules.length
+          : 0;
+        subBadge.textContent = ruleCnt > 0 ? `차단 ${ruleCnt}` : '0';
+        subBadge.className = ruleCnt > 0 ? 'ns-pill ns-pill-warn' : 'ns-pill ns-pill-muted';
+      }
+    }
+  }
+
+  function handleNetSecLiveAlert(alertObj) {
+    if (!alertObj) return;
+    const seq = Number(alertObj.seq || 0);
+    const unread = Number(alertObj.unread || 0);
+    updateNetSecUnreadBadges(unread);
+    if (lastSeenNetSecAlertSeq < 0) {
+      lastSeenNetSecAlertSeq = seq;
+      return;
+    }
+    if (seq > lastSeenNetSecAlertSeq && alertObj.msg) {
+      lastSeenNetSecAlertSeq = seq;
+      showToast(`🛡️ [보안 감지] ${alertObj.msg}`);
+      if (activeMainTab === 'netdisk' && activeNetDiskSubTab === 'events') {
+        fetchNetSecEventsNow(false);
+      }
+    }
+  }
+
+  function formatShortTs(unixSecs) {
+    if (!unixSecs) return '-';
+    const dt = new Date(Number(unixSecs) * 1000);
+    const mm = String(dt.getMonth() + 1).padStart(2, '0');
+    const dd = String(dt.getDate()).padStart(2, '0');
+    const hh = String(dt.getHours()).padStart(2, '0');
+    const mi = String(dt.getMinutes()).padStart(2, '0');
+    const ss = String(dt.getSeconds()).padStart(2, '0');
+    return `${mm}-${dd} ${hh}:${mi}:${ss}`;
+  }
+
+  async function fetchNetSecEventsNow(manualToast) {
+    try {
+      const res = await apiFetch('/api/netsec_events');
+      if (!res.ok) return;
+      const data = await res.json();
+      if (data && data.ok) {
+        lastNetSecEventsData = data;
+        renderNetSecEventsAndRules();
+        updateNetSecUnreadBadges(activeNetDiskSubTab === 'events' ? 0 : data.unread);
+        if (manualToast) {
+          showToast(`보안 이벤트 ${(data.events || []).length}건 · 방화벽 규칙 ${(data.rules || []).length}건 갱신`);
+        }
+      }
+    } catch (e) {
+      // 일시적 통신 실패 무시
+    }
+  }
+
+  function renderNetSecEventsAndRules() {
+    if (!lastNetSecEventsData) return;
+    const rules = lastNetSecEventsData.rules || [];
+    const events = lastNetSecEventsData.events || [];
+
+    const fwBadge = document.getElementById('ns-fw-count-badge');
+    if (fwBadge) fwBadge.textContent = `${fmtNum(rules.length)}개 차단 중`;
+
+    const fwTbody = document.getElementById('ns-fw-rules-tbody');
+    if (fwTbody) {
+      if (rules.length === 0) {
+        fwTbody.innerHTML = `<tr><td colspan="4" style="text-align:center; padding: 24px; color: var(--text-muted);">차단된 방화벽 규칙이 없습니다.</td></tr>`;
+      } else {
+        fwTbody.innerHTML = rules.map(r => {
+          const kindPill = r.kind === 'ip'
+            ? `<span class="ns-pill ns-pill-high">IP</span>`
+            : `<span class="ns-pill ns-pill-warn">앱</span>`;
+          return `
+            <tr>
+              <td>${kindPill}</td>
+              <td>
+                <div style="font-weight:700; font-size:12px;">${escapeHtml(r.label)}</div>
+                <span class="ns-path-sub" title="${escapeHtml(r.target)}">${escapeHtml(r.target)}</span>
+              </td>
+              <td style="font-size:11px; color:var(--text-muted); font-variant-numeric:tabular-nums;">${formatShortTs(r.created_ts)}</td>
+              <td>
+                <button class="ns-act-btn" onclick="unblockFirewallRule('${escapeJsStr(r.rule_name)}', '${escapeJsStr(r.label)}')">차단 해제</button>
+              </td>
+            </tr>
+          `;
+        }).join('');
+      }
+    }
+
+    const evTbody = document.getElementById('ns-events-tbody');
+    if (evTbody) {
+      const filtered = events.filter(ev => {
+        if (activeNetSecEventFilter === 'alert') return ev.severity === 'high' || ev.severity === 'warn';
+        if (activeNetSecEventFilter === 'conn') return ev.kind === 'new_unsigned' || ev.kind === 'high_risk' || ev.kind === 'new_external';
+        if (activeNetSecEventFilter === 'fw') return ev.kind === 'fw_block' || ev.kind === 'fw_unblock';
+        return true;
+      });
+      if (filtered.length === 0) {
+        evTbody.innerHTML = `<tr><td colspan="4" style="text-align:center; padding: 24px; color: var(--text-muted);">조건에 해당하는 보안 이벤트가 없습니다.</td></tr>`;
+      } else {
+        evTbody.innerHTML = filtered.slice(0, 150).map(ev => {
+          const rowCls = ev.severity === 'high' ? 'ns-row-high' : (ev.severity === 'warn' ? 'ns-row-warn' : '');
+          const sevPill = ev.severity === 'high'
+            ? `<span class="ns-pill ns-pill-high">위험</span>`
+            : (ev.severity === 'warn'
+                ? `<span class="ns-pill ns-pill-warn">경고</span>`
+                : `<span class="ns-pill ns-pill-muted">기록</span>`);
+          const targetLine = [ev.proc_name, ev.remote].filter(Boolean).join(' → ');
+          return `
+            <tr class="${rowCls}">
+              <td style="font-size:11px; color:var(--text-muted); font-variant-numeric:tabular-nums;">${formatShortTs(ev.ts)}</td>
+              <td>${sevPill}</td>
+              <td>
+                <div style="font-weight:700; font-size:12px;">${escapeHtml(ev.title)}</div>
+                <div style="font-size:11px; color:var(--text-secondary); margin-top:2px;">${escapeHtml(ev.detail)}</div>
+              </td>
+              <td style="font-size:11px; color:var(--text-secondary); font-variant-numeric:tabular-nums;">
+                <div>${escapeHtml(targetLine || '-')}</div>
+                ${ev.exe_path ? `<span class="ns-path-sub" style="max-width:150px;" title="${escapeHtml(ev.exe_path)}">${escapeHtml(ev.exe_path)}</span>` : ''}
+              </td>
+            </tr>
+          `;
+        }).join('');
+      }
+    }
+  }
+
+  async function blockIpWithFirewall(ip) {
+    if (!confirm(`[Windows 방화벽] 원격 IP (${ip})로의 아웃바운드 통신을 차단할까요?\n('연결 이력 · 방화벽' 탭에서 언제든 해제할 수 있습니다.)`)) return;
+    try {
+      const res = await apiFetch(`/api/fw_block_ip?ip=${encodeURIComponent(ip)}`, { method: 'POST' });
+      const data = await res.json();
+      if (data && data.ok) {
+        showToast(data.uac ? `UAC 승인 후 방화벽 IP 차단(${ip})이 적용됩니다.` : `방화벽에서 IP ${ip} 차단을 완료했습니다.`);
+        fetchNetSecEventsNow(false);
+      } else {
+        showToast(data?.error || '방화벽 IP 차단에 실패했습니다.');
+      }
+    } catch (e) {
+      showToast('방화벽 차단 요청 중 오류가 발생했습니다.');
+    }
+  }
+
+  async function blockAppWithFirewall(pid, name) {
+    if (!confirm(`[Windows 방화벽] ${name} (PID: ${pid}) 프로그램의 모든 외부 통신을 차단할까요?\n('연결 이력 · 방화벽' 탭에서 언제든 해제할 수 있습니다.)`)) return;
+    try {
+      const res = await apiFetch(`/api/fw_block_app?pid=${pid}`, { method: 'POST' });
+      const data = await res.json();
+      if (data && data.ok) {
+        showToast(data.uac ? `UAC 승인 후 ${name} 방화벽 차단이 적용됩니다.` : `방화벽에서 ${name} 외부 통신을 차단했습니다.`);
+        fetchNetSecEventsNow(false);
+      } else {
+        showToast(data?.error || '방화벽 앱 차단에 실패했습니다.');
+      }
+    } catch (e) {
+      showToast('방화벽 앱 차단 요청 중 오류가 발생했습니다.');
+    }
+  }
+
+  async function unblockFirewallRule(ruleName, label) {
+    if (!confirm(`[Windows 방화벽] '${label}' 차단 규칙을 해제할까요?`)) return;
+    try {
+      const res = await apiFetch(`/api/fw_unblock?name=${encodeURIComponent(ruleName)}`, { method: 'POST' });
+      const data = await res.json();
+      if (data && data.ok) {
+        showToast(data.uac ? `UAC 승인 후 '${label}' 차단이 해제됩니다.` : `'${label}' 방화벽 차단을 해제했습니다.`);
+        fetchNetSecEventsNow(false);
+      } else {
+        showToast(data?.error || '방화벽 차단 해제에 실패했습니다.');
+      }
+    } catch (e) {
+      showToast('방화벽 차단 해제 요청 중 오류가 발생했습니다.');
+    }
+  }
+
+  async function clearNetSecEventsAction() {
+    if (!confirm('기록된 보안 이벤트 및 연결 이력 타임라인을 모두 비울까요?\n(등록된 방화벽 차단 규칙은 유지됩니다.)')) return;
+    try {
+      await apiFetch('/api/netsec_clear_events', { method: 'POST' });
+      showToast('보안 이벤트 이력을 비웠습니다.');
+      fetchNetSecEventsNow(false);
+    } catch (e) {
+      showToast('이력 비우기에 실패했습니다.');
     }
   }
 
@@ -14630,6 +15765,7 @@ const INDEX_HTML: &str = r#"<!DOCTYPE html>
       };
 
       updateGridMetricsUI(lastStatsData);
+      handleNetSecLiveAlert(d.netsec_alert);
 
       if (activeMainTab === 'gamelog') {
         renderGameLogDashboard();
