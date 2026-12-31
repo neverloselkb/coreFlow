@@ -2,12 +2,13 @@
 #![cfg_attr(not(target_os = "windows"), allow(dead_code, unused_imports, unused_variables))]
 
 use std::{
+    collections::{HashMap, HashSet},
     io::{BufRead, BufReader, Read, Write},
     net::{SocketAddr, TcpListener, TcpStream},
     process::{Command, Stdio},
     sync::{
         atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicUsize, Ordering},
-        Arc, Mutex,
+        Arc, Mutex, OnceLock,
     },
     thread,
     time::{Duration, Instant, SystemTime, UNIX_EPOCH},
@@ -204,6 +205,14 @@ extern "system" {
         TableClass: u32,
         Reserved: u32,
     ) -> u32;
+    fn GetExtendedUdpTable(
+        pUdpTable: *mut std::ffi::c_void,
+        pdwSize: *mut u32,
+        bOrder: i32,
+        ulAf: u32,
+        TableClass: u32,
+        Reserved: u32,
+    ) -> u32;
     fn IcmpCreateFile() -> isize;
     fn IcmpCloseHandle(IcmpHandle: isize) -> i32;
     fn IcmpSendEcho(
@@ -216,6 +225,88 @@ extern "system" {
         ReplySize: u32,
         Timeout: u32,
     ) -> u32;
+}
+
+#[cfg(target_os = "windows")]
+#[repr(C)]
+struct WinTrustGuid {
+    data1: u32,
+    data2: u16,
+    data3: u16,
+    data4: [u8; 8],
+}
+
+#[cfg(target_os = "windows")]
+#[repr(C)]
+struct WinTrustFileInfo {
+    cb_struct: u32,
+    pcwsz_file_path: *const u16,
+    h_file: isize,
+    pg_known_subject: *mut WinTrustGuid,
+}
+
+#[cfg(target_os = "windows")]
+#[repr(C)]
+struct WinTrustData {
+    cb_struct: u32,
+    p_policy_callback_data: *mut std::ffi::c_void,
+    p_sip_client_data: *mut std::ffi::c_void,
+    dw_ui_choice: u32,
+    fdw_revocation_checks: u32,
+    dw_union_choice: u32,
+    p_file: *mut WinTrustFileInfo,
+    dw_state_action: u32,
+    h_wvt_state_data: isize,
+    pwsz_url_reference: *const u16,
+    dw_prov_flags: u32,
+    dw_ui_context: u32,
+    p_signature_settings: *mut std::ffi::c_void,
+}
+
+#[cfg(target_os = "windows")]
+#[repr(C)]
+struct CatalogInfoW {
+    cb_struct: u32,
+    wsz_catalog_file: [u16; 260],
+}
+
+#[cfg(target_os = "windows")]
+#[link(name = "Wintrust")]
+extern "system" {
+    fn WinVerifyTrust(
+        hwnd: isize,
+        pgActionID: *const WinTrustGuid,
+        pWVTData: *mut WinTrustData,
+    ) -> i32;
+    fn CryptCATAdminAcquireContext(
+        phCatAdmin: *mut isize,
+        pgSubsystem: *const WinTrustGuid,
+        dwFlags: u32,
+    ) -> i32;
+    fn CryptCATAdminReleaseContext(hCatAdmin: isize, dwFlags: u32) -> i32;
+    fn CryptCATAdminCalcHashFromFileHandle(
+        hFile: isize,
+        pcbHash: *mut u32,
+        pbHash: *mut u8,
+        dwFlags: u32,
+    ) -> i32;
+    fn CryptCATAdminEnumCatalogFromHash(
+        hCatAdmin: isize,
+        pbHash: *const u8,
+        cbHash: u32,
+        dwFlags: u32,
+        phPrevCatInfo: *mut isize,
+    ) -> isize;
+    fn CryptCATAdminReleaseCatalogContext(
+        hCatAdmin: isize,
+        hCatInfo: isize,
+        dwFlags: u32,
+    ) -> i32;
+    fn CryptCATCatalogInfoFromContext(
+        hCatInfo: isize,
+        psCatInfo: *mut CatalogInfoW,
+        dwFlags: u32,
+    ) -> i32;
 }
 
 #[repr(C)]
@@ -2199,6 +2290,651 @@ fn get_process_tcp_endpoints(target_pid: u32) -> Vec<ProcessConnection> {
 #[cfg(not(target_os = "windows"))]
 fn get_process_tcp_endpoints(_target_pid: u32) -> Vec<ProcessConnection> {
     Vec::new()
+}
+
+// ============================================================================
+// 실시간 네트워크 보안 모니터 (TCP/UDP 연결 추적 + Authenticode 서명 검증 + 위험 탐지)
+// ============================================================================
+
+#[cfg(target_os = "windows")]
+fn win_verify_trust_file_only(wide_path: &[u16]) -> i32 {
+    const WTD_UI_NONE: u32 = 2;
+    const WTD_REVOKE_NONE: u32 = 0;
+    const WTD_CHOICE_FILE: u32 = 1;
+    const WTD_STATEACTION_VERIFY: u32 = 1;
+    const WTD_STATEACTION_CLOSE: u32 = 2;
+    const WTD_CACHE_ONLY_URL_RETRIEVAL: u32 = 0x0000_0004;
+    const WTD_REVOCATION_CHECK_NONE: u32 = 0x0000_0010;
+
+    // WINTRUST_ACTION_GENERIC_VERIFY_V2 {00AAC56B-CD44-11d0-8CC2-00C04FC295EE}
+    let action_guid = WinTrustGuid {
+        data1: 0x00AA_C56B,
+        data2: 0xCD44,
+        data3: 0x11d0,
+        data4: [0x8C, 0xC2, 0x00, 0xC0, 0x4F, 0xC2, 0x95, 0xEE],
+    };
+
+    let mut file_info = WinTrustFileInfo {
+        cb_struct: std::mem::size_of::<WinTrustFileInfo>() as u32,
+        pcwsz_file_path: wide_path.as_ptr(),
+        h_file: 0,
+        pg_known_subject: std::ptr::null_mut(),
+    };
+
+    let mut trust_data = WinTrustData {
+        cb_struct: std::mem::size_of::<WinTrustData>() as u32,
+        p_policy_callback_data: std::ptr::null_mut(),
+        p_sip_client_data: std::ptr::null_mut(),
+        dw_ui_choice: WTD_UI_NONE,
+        fdw_revocation_checks: WTD_REVOKE_NONE,
+        dw_union_choice: WTD_CHOICE_FILE,
+        p_file: &mut file_info,
+        dw_state_action: WTD_STATEACTION_VERIFY,
+        h_wvt_state_data: 0,
+        pwsz_url_reference: std::ptr::null(),
+        dw_prov_flags: WTD_CACHE_ONLY_URL_RETRIEVAL | WTD_REVOCATION_CHECK_NONE,
+        dw_ui_context: 0,
+        p_signature_settings: std::ptr::null_mut(),
+    };
+
+    let status = unsafe { WinVerifyTrust(-1, &action_guid, &mut trust_data) };
+    trust_data.dw_state_action = WTD_STATEACTION_CLOSE;
+    let _ = unsafe { WinVerifyTrust(-1, &action_guid, &mut trust_data) };
+    status
+}
+
+#[cfg(target_os = "windows")]
+fn verify_catalog_signature(path: &str) -> bool {
+    use std::os::windows::io::AsRawHandle;
+    let file = match std::fs::File::open(path) {
+        Ok(f) => f,
+        Err(_) => return false,
+    };
+    let h_file = file.as_raw_handle() as isize;
+    let mut hash_len: u32 = 0;
+    unsafe {
+        let _ = CryptCATAdminCalcHashFromFileHandle(h_file, &mut hash_len, std::ptr::null_mut(), 0);
+    }
+    if hash_len == 0 || hash_len > 128 {
+        return false;
+    }
+    let mut hash_buf = vec![0u8; hash_len as usize];
+    let ok = unsafe {
+        CryptCATAdminCalcHashFromFileHandle(h_file, &mut hash_len, hash_buf.as_mut_ptr(), 0)
+    };
+    if ok == 0 {
+        return false;
+    }
+    let mut h_cat_admin: isize = 0;
+    if unsafe { CryptCATAdminAcquireContext(&mut h_cat_admin, std::ptr::null(), 0) } == 0
+        || h_cat_admin == 0
+    {
+        return false;
+    }
+
+    let mut verified = false;
+    let h_cat_info = unsafe {
+        CryptCATAdminEnumCatalogFromHash(
+            h_cat_admin,
+            hash_buf.as_ptr(),
+            hash_len,
+            0,
+            std::ptr::null_mut(),
+        )
+    };
+    if h_cat_info != 0 {
+        let mut cat_info = CatalogInfoW {
+            cb_struct: std::mem::size_of::<CatalogInfoW>() as u32,
+            wsz_catalog_file: [0u16; 260],
+        };
+        if unsafe { CryptCATCatalogInfoFromContext(h_cat_info, &mut cat_info, 0) } != 0 {
+            if win_verify_trust_file_only(&cat_info.wsz_catalog_file) == 0 {
+                verified = true;
+            }
+        }
+        unsafe {
+            CryptCATAdminReleaseCatalogContext(h_cat_admin, h_cat_info, 0);
+        }
+    }
+    unsafe {
+        CryptCATAdminReleaseContext(h_cat_admin, 0);
+    }
+    verified
+}
+
+/// 실행 파일의 Authenticode / Windows 카탈로그 디지털 서명 상태 조회 (경로별 10분 캐시)
+fn verify_executable_signature(exe_path: &str) -> &'static str {
+    if exe_path.is_empty() {
+        return "unknown";
+    }
+    static SIG_CACHE: OnceLock<Mutex<HashMap<String, (&'static str, Instant)>>> = OnceLock::new();
+    let cache = SIG_CACHE.get_or_init(|| Mutex::new(HashMap::new()));
+    let key = exe_path.to_lowercase();
+    if let Ok(guard) = cache.lock() {
+        if let Some((status, ts)) = guard.get(&key) {
+            if ts.elapsed() < Duration::from_secs(600) {
+                return status;
+            }
+        }
+    }
+
+    #[cfg(target_os = "windows")]
+    let result: &'static str = {
+        const TRUST_E_NOSIGNATURE: i32 = 0x800B_0100u32 as i32;
+        const TRUST_E_SUBJECT_FORM_UNKNOWN: i32 = 0x800B_0003u32 as i32;
+        const TRUST_E_PROVIDER_UNKNOWN: i32 = 0x800B_0001u32 as i32;
+
+        let wide = to_wide(exe_path);
+        let status = win_verify_trust_file_only(&wide);
+        if status == 0 {
+            "signed"
+        } else if status == TRUST_E_NOSIGNATURE
+            || status == TRUST_E_SUBJECT_FORM_UNKNOWN
+            || status == TRUST_E_PROVIDER_UNKNOWN
+        {
+            if verify_catalog_signature(exe_path) {
+                "signed"
+            } else {
+                "unsigned"
+            }
+        } else {
+            "invalid"
+        }
+    };
+
+    #[cfg(not(target_os = "windows"))]
+    let result: &'static str = "unknown";
+
+    if let Ok(mut guard) = cache.lock() {
+        if guard.len() > 512 {
+            guard.retain(|_, (_, ts)| ts.elapsed() < Duration::from_secs(600));
+        }
+        guard.insert(key, (result, Instant::now()));
+    }
+    result
+}
+
+fn tcp_state_label(state: u32) -> &'static str {
+    match state {
+        1 => "CLOSED",
+        2 => "LISTEN",
+        3 => "SYN_SENT",
+        4 => "SYN_RCVD",
+        5 => "ESTABLISHED",
+        6 => "FIN_WAIT1",
+        7 => "FIN_WAIT2",
+        8 => "CLOSE_WAIT",
+        9 => "CLOSING",
+        10 => "LAST_ACK",
+        11 => "TIME_WAIT",
+        12 => "DELETE_TCB",
+        _ => "UNKNOWN",
+    }
+}
+
+fn assess_netsec_risk(
+    proto: &str,
+    pid: u32,
+    proc_name: &str,
+    exe_path: &str,
+    sig: &str,
+    local_ip: std::net::Ipv4Addr,
+    local_port: u16,
+    remote_ip: std::net::Ipv4Addr,
+    remote_port: u16,
+    state: &str,
+) -> (&'static str, &'static str) {
+    let is_external = proto == "TCP" && state != "LISTEN" && is_public_ipv4(remote_ip);
+    let is_listen_all = (state == "LISTEN" || proto == "UDP") && local_ip.is_unspecified();
+    let name_l = proc_name.to_lowercase();
+    let path_l = exe_path.to_lowercase();
+
+    let is_lolbin = matches!(
+        name_l.as_str(),
+        "powershell.exe"
+            | "pwsh.exe"
+            | "cmd.exe"
+            | "wscript.exe"
+            | "cscript.exe"
+            | "mshta.exe"
+            | "rundll32.exe"
+            | "regsvr32.exe"
+            | "certutil.exe"
+            | "bitsadmin.exe"
+            | "msiexec.exe"
+            | "forfiles.exe"
+            | "wmic.exe"
+    );
+
+    let is_suspicious_path = !path_l.is_empty()
+        && (path_l.contains("\\appdata\\local\\temp\\")
+            || path_l.contains("\\windows\\temp\\")
+            || path_l.contains("\\users\\public\\")
+            || path_l.contains("\\downloads\\")
+            || path_l.contains("\\$recycle.bin\\"));
+
+    let is_backdoor_port = matches!(
+        remote_port,
+        4444 | 1337 | 5555 | 6667 | 6697 | 31337 | 12345 | 54321 | 9001 | 9050
+    ) || (is_listen_all
+        && matches!(
+            local_port,
+            4444 | 1337 | 5555 | 6667 | 31337 | 12345 | 54321
+        ));
+
+    let is_exposed_admin_port = is_listen_all
+        && matches!(
+            local_port,
+            3389 | 445 | 135 | 139 | 5985 | 5986 | 23 | 21 | 22 | 5900
+        );
+
+    if is_lolbin && is_external {
+        return ("high", "시스템 도구(LOLBin) 외부 접속");
+    }
+    if sig == "invalid" && (is_external || is_listen_all) {
+        return ("high", "디지털 서명 오류/변조 의심");
+    }
+    if is_backdoor_port && (is_external || is_listen_all) {
+        return ("high", "원격제어/백도어 의심 포트");
+    }
+    if is_suspicious_path && sig == "unsigned" && is_external {
+        return ("high", "임시/공용 경로 미서명 외부 접속");
+    }
+    if state == "SYN_RCVD" {
+        return ("warn", "외부 인바운드 연결 대기(SYN)");
+    }
+    if is_exposed_admin_port {
+        if pid <= 4 || name_l == "svchost.exe" || name_l == "lsass.exe" {
+            return ("warn", "Windows 원격/공유 포트 외부 개방");
+        }
+        return ("warn", "위험 관리 포트 외부 개방 (0.0.0.0)");
+    }
+    if is_suspicious_path && is_external {
+        return ("warn", "임시/다운로드 폴더 실행 파일");
+    }
+    if sig == "unsigned" && is_external {
+        return ("warn", "미서명 프로그램 외부 통신");
+    }
+    ("safe", "")
+}
+
+/// PID로 현재 실행 중인 프로세스의 실제 실행 파일 경로 조회 (서버 측 신뢰 검증용)
+fn get_exe_path_for_pid(pid: u32) -> Option<String> {
+    if pid <= 4 {
+        return None;
+    }
+    let target_pid = sysinfo::Pid::from_u32(pid);
+    let mut sys = System::new();
+    sys.refresh_processes_specifics(
+        sysinfo::ProcessesToUpdate::Some(&[target_pid]),
+        false,
+        sysinfo::ProcessRefreshKind::nothing().with_exe(sysinfo::UpdateKind::OnlyIfNotSet),
+    );
+    sys.process(target_pid)
+        .and_then(|p| p.exe())
+        .map(|p| p.to_string_lossy().into_owned())
+        .filter(|s| !s.is_empty())
+}
+
+/// 파일의 SHA-256 해시 계산 (최대 128MB, 경로+크기+수정시각 기준 캐시)
+fn compute_file_sha256_cached(exe_path: &str) -> Result<String, String> {
+    let meta = std::fs::metadata(exe_path).map_err(|_| "파일 메타데이터를 읽을 수 없습니다.".to_string())?;
+    let file_len = meta.len();
+    if file_len == 0 {
+        return Err("빈 파일입니다.".to_string());
+    }
+    if file_len > 128 * 1024 * 1024 {
+        return Err("파일 크기가 128MB를 초과하여 해시 계산을 생략했습니다.".to_string());
+    }
+    let mtime_secs = meta
+        .modified()
+        .ok()
+        .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+        .map(|d| d.as_secs())
+        .unwrap_or(0);
+
+    static HASH_CACHE: OnceLock<Mutex<HashMap<(String, u64, u64), String>>> = OnceLock::new();
+    let cache = HASH_CACHE.get_or_init(|| Mutex::new(HashMap::new()));
+    let cache_key = (exe_path.to_lowercase(), file_len, mtime_secs);
+    if let Ok(guard) = cache.lock() {
+        if let Some(cached) = guard.get(&cache_key) {
+            return Ok(cached.clone());
+        }
+    }
+
+    let bytes = std::fs::read(exe_path).map_err(|_| "파일 읽기 권한이 없거나 잠겨 있습니다.".to_string())?;
+    let hex = sha256_hex(&bytes);
+    if let Ok(mut guard) = cache.lock() {
+        if guard.len() > 256 {
+            guard.clear();
+        }
+        guard.insert(cache_key, hex.clone());
+    }
+    Ok(hex)
+}
+
+#[cfg(target_os = "windows")]
+fn collect_netsec_snapshot_json() -> String {
+    struct NetSecRow {
+        proto: &'static str,
+        pid: u32,
+        name: String,
+        exe_path: String,
+        sig: &'static str,
+        local_ip: String,
+        local_port: u16,
+        remote_ip: String,
+        remote_port: u16,
+        state: &'static str,
+        is_external: bool,
+        risk: &'static str,
+        reason: &'static str,
+        sort_key: (u8, u8, u32, u16),
+    }
+
+    let mut sys = System::new();
+    sys.refresh_processes_specifics(
+        sysinfo::ProcessesToUpdate::All,
+        false,
+        sysinfo::ProcessRefreshKind::nothing().with_exe(sysinfo::UpdateKind::OnlyIfNotSet),
+    );
+
+    let mut proc_info_map: HashMap<u32, (String, String, &'static str)> = HashMap::new();
+    proc_info_map.insert(0, ("System Idle".to_string(), String::new(), "system"));
+    proc_info_map.insert(4, ("System".to_string(), String::new(), "system"));
+
+    let resolve_proc = |pid: u32,
+                        sys_ref: &System,
+                        map: &mut HashMap<u32, (String, String, &'static str)>|
+     -> (String, String, &'static str) {
+        if let Some(entry) = map.get(&pid) {
+            return entry.clone();
+        }
+        let spid = sysinfo::Pid::from_u32(pid);
+        let (name, exe_path, sig) = if let Some(p) = sys_ref.process(spid) {
+            let pname = p.name().to_string_lossy().into_owned();
+            let pexe = p
+                .exe()
+                .map(|e| e.to_string_lossy().into_owned())
+                .unwrap_or_default();
+            let psig = if pexe.is_empty() {
+                "unknown"
+            } else {
+                verify_executable_signature(&pexe)
+            };
+            (pname, pexe, psig)
+        } else {
+            (format!("PID {}", pid), String::new(), "unknown")
+        };
+        map.insert(pid, (name.clone(), exe_path.clone(), sig));
+        (name, exe_path, sig)
+    };
+
+    let mut rows: Vec<NetSecRow> = Vec::with_capacity(128);
+    let mut seen_dedup: HashSet<(&'static str, u32, [u8; 4], u16, [u8; 4], u16, &'static str)> =
+        HashSet::new();
+
+    // 1. TCP IPv4 테이블 (GetExtendedTcpTable)
+    const AF_INET: u32 = 2;
+    const TCP_TABLE_OWNER_PID_ALL: u32 = 5;
+    let mut tcp_size: u32 = 0;
+    unsafe {
+        GetExtendedTcpTable(
+            std::ptr::null_mut(),
+            &mut tcp_size,
+            0,
+            AF_INET,
+            TCP_TABLE_OWNER_PID_ALL,
+            0,
+        );
+    }
+    if tcp_size > 0 {
+        let mut buf = vec![0u8; tcp_size as usize];
+        let ret = unsafe {
+            GetExtendedTcpTable(
+                buf.as_mut_ptr() as *mut _,
+                &mut tcp_size,
+                0,
+                AF_INET,
+                TCP_TABLE_OWNER_PID_ALL,
+                0,
+            )
+        };
+        if ret == 0 && buf.len() >= 4 {
+            let count = u32::from_ne_bytes([buf[0], buf[1], buf[2], buf[3]]) as usize;
+            for i in 0..count {
+                let base = 4 + i * 24;
+                if base + 24 > buf.len() {
+                    break;
+                }
+                let state_num =
+                    u32::from_ne_bytes([buf[base], buf[base + 1], buf[base + 2], buf[base + 3]]);
+                let state = tcp_state_label(state_num);
+                // 이미 종료 대기 중인 TIME_WAIT / CLOSED는 화면 노이즈를 줄이기 위해 제외
+                if state == "TIME_WAIT" || state == "CLOSED" {
+                    continue;
+                }
+                let local_bytes = [buf[base + 4], buf[base + 5], buf[base + 6], buf[base + 7]];
+                let local_ip = std::net::Ipv4Addr::from(local_bytes);
+                let local_port =
+                    u16::from_be(u16::from_ne_bytes([buf[base + 8], buf[base + 9]]));
+                let remote_bytes = [
+                    buf[base + 12],
+                    buf[base + 13],
+                    buf[base + 14],
+                    buf[base + 15],
+                ];
+                let remote_ip = std::net::Ipv4Addr::from(remote_bytes);
+                let remote_port = if state == "LISTEN" {
+                    0
+                } else {
+                    u16::from_be(u16::from_ne_bytes([buf[base + 16], buf[base + 17]]))
+                };
+                let pid = u32::from_ne_bytes([
+                    buf[base + 20],
+                    buf[base + 21],
+                    buf[base + 22],
+                    buf[base + 23],
+                ]);
+                if !seen_dedup.insert((
+                    "TCP",
+                    pid,
+                    local_bytes,
+                    local_port,
+                    remote_bytes,
+                    remote_port,
+                    state,
+                )) {
+                    continue;
+                }
+                let (name, exe_path, sig) = resolve_proc(pid, &sys, &mut proc_info_map);
+                let is_external = state != "LISTEN" && is_public_ipv4(remote_ip);
+                let (risk, reason) = assess_netsec_risk(
+                    "TCP",
+                    pid,
+                    &name,
+                    &exe_path,
+                    sig,
+                    local_ip,
+                    local_port,
+                    remote_ip,
+                    remote_port,
+                    state,
+                );
+                let risk_rank = match risk {
+                    "high" => 0,
+                    "warn" => 1,
+                    _ => 2,
+                };
+                let scope_rank = if is_external {
+                    0
+                } else if state == "LISTEN" {
+                    1
+                } else {
+                    2
+                };
+                rows.push(NetSecRow {
+                    proto: "TCP",
+                    pid,
+                    name,
+                    exe_path,
+                    sig,
+                    local_ip: local_ip.to_string(),
+                    local_port,
+                    remote_ip: if state == "LISTEN" {
+                        "*".to_string()
+                    } else {
+                        remote_ip.to_string()
+                    },
+                    remote_port,
+                    state,
+                    is_external,
+                    risk,
+                    reason,
+                    sort_key: (risk_rank, scope_rank, pid, local_port),
+                });
+            }
+        }
+    }
+
+    // 2. UDP IPv4 테이블 (GetExtendedUdpTable)
+    const UDP_TABLE_OWNER_PID: u32 = 1;
+    let mut udp_size: u32 = 0;
+    unsafe {
+        GetExtendedUdpTable(
+            std::ptr::null_mut(),
+            &mut udp_size,
+            0,
+            AF_INET,
+            UDP_TABLE_OWNER_PID,
+            0,
+        );
+    }
+    if udp_size > 0 {
+        let mut buf = vec![0u8; udp_size as usize];
+        let ret = unsafe {
+            GetExtendedUdpTable(
+                buf.as_mut_ptr() as *mut _,
+                &mut udp_size,
+                0,
+                AF_INET,
+                UDP_TABLE_OWNER_PID,
+                0,
+            )
+        };
+        if ret == 0 && buf.len() >= 4 {
+            let count = u32::from_ne_bytes([buf[0], buf[1], buf[2], buf[3]]) as usize;
+            for i in 0..count {
+                let base = 4 + i * 12;
+                if base + 12 > buf.len() {
+                    break;
+                }
+                let local_bytes = [buf[base], buf[base + 1], buf[base + 2], buf[base + 3]];
+                let local_ip = std::net::Ipv4Addr::from(local_bytes);
+                let local_port =
+                    u16::from_be(u16::from_ne_bytes([buf[base + 4], buf[base + 5]]));
+                let pid = u32::from_ne_bytes([
+                    buf[base + 8],
+                    buf[base + 9],
+                    buf[base + 10],
+                    buf[base + 11],
+                ]);
+                if !seen_dedup.insert(("UDP", pid, local_bytes, local_port, [0; 4], 0, "UDP")) {
+                    continue;
+                }
+                let (name, exe_path, sig) = resolve_proc(pid, &sys, &mut proc_info_map);
+                let (risk, reason) = assess_netsec_risk(
+                    "UDP",
+                    pid,
+                    &name,
+                    &exe_path,
+                    sig,
+                    local_ip,
+                    local_port,
+                    std::net::Ipv4Addr::UNSPECIFIED,
+                    0,
+                    "UDP",
+                );
+                let risk_rank = match risk {
+                    "high" => 0,
+                    "warn" => 1,
+                    _ => 2,
+                };
+                rows.push(NetSecRow {
+                    proto: "UDP",
+                    pid,
+                    name,
+                    exe_path,
+                    sig,
+                    local_ip: local_ip.to_string(),
+                    local_port,
+                    remote_ip: "*".to_string(),
+                    remote_port: 0,
+                    state: "UDP",
+                    is_external: false,
+                    risk,
+                    reason,
+                    sort_key: (risk_rank, 1, pid, local_port),
+                });
+            }
+        }
+    }
+
+    rows.sort_by_key(|r| r.sort_key);
+
+    let total_conns = rows.len();
+    let external_conns = rows.iter().filter(|r| r.is_external).count();
+    let listen_ports = rows
+        .iter()
+        .filter(|r| r.state == "LISTEN" || r.proto == "UDP")
+        .count();
+    let high_risk_count = rows.iter().filter(|r| r.risk == "high").count();
+    let warn_count = rows.iter().filter(|r| r.risk == "warn").count();
+    let unsigned_ext_count = rows
+        .iter()
+        .filter(|r| r.is_external && (r.sig == "unsigned" || r.sig == "invalid"))
+        .count();
+
+    let mut out = String::with_capacity(4096 + rows.len() * 192);
+    out.push_str(&format!(
+        r#"{{"ok":true,"total_conns":{},"external_conns":{},"listen_ports":{},"high_risk_count":{},"warn_count":{},"unsigned_ext_count":{},"self_pid":{},"connections":["#,
+        total_conns,
+        external_conns,
+        listen_ports,
+        high_risk_count,
+        warn_count,
+        unsigned_ext_count,
+        std::process::id()
+    ));
+
+    for (idx, r) in rows.iter().take(400).enumerate() {
+        if idx > 0 {
+            out.push(',');
+        }
+        out.push_str(&format!(
+            r#"{{"proto":"{}","pid":{},"name":"{}","exe_path":"{}","sig":"{}","local_ip":"{}","local_port":{},"remote_ip":"{}","remote_port":{},"state":"{}","is_external":{},"risk":"{}","reason":"{}"}}"#,
+            r.proto,
+            r.pid,
+            json_escape(&r.name),
+            json_escape(&r.exe_path),
+            r.sig,
+            r.local_ip,
+            r.local_port,
+            r.remote_ip,
+            r.remote_port,
+            r.state,
+            if r.is_external { "true" } else { "false" },
+            r.risk,
+            json_escape(r.reason),
+        ));
+    }
+    out.push_str("]}");
+    out
+}
+
+#[cfg(not(target_os = "windows"))]
+fn collect_netsec_snapshot_json() -> String {
+    r#"{"ok":true,"total_conns":0,"external_conns":0,"listen_ports":0,"high_risk_count":0,"warn_count":0,"unsigned_ext_count":0,"self_pid":0,"connections":[]}"#.to_string()
 }
 
 #[cfg(target_os = "windows")]
@@ -5979,12 +6715,86 @@ fn handle_client(
             json
         );
         let _ = stream.write_all(resp.as_bytes());
+    } else if first_line.starts_with("GET /api/netsec_hash") {
+        let resp_json = if let Some(pid) = parse_query_u32(&first_line, "pid") {
+            if let Some(exe_path) = get_exe_path_for_pid(pid) {
+                match compute_file_sha256_cached(&exe_path) {
+                    Ok(hash) => format!(
+                        r#"{{"ok":true,"sha256":"{}","path":"{}"}}"#,
+                        hash,
+                        json_escape(&exe_path)
+                    ),
+                    Err(e) => format!(r#"{{"ok":false,"error":"{}"}}"#, json_escape(&e)),
+                }
+            } else {
+                r#"{"ok":false,"error":"프로세스 실행 파일 경로를 확인할 수 없습니다."}"#.to_string()
+            }
+        } else {
+            r#"{"ok":false,"error":"잘못된 PID 요청입니다."}"#.to_string()
+        };
+        let resp = format!(
+            "HTTP/1.1 200 OK\r\nContent-Type: application/json; charset=utf-8\r\nX-Content-Type-Options: nosniff\r\nCache-Control: no-store\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+            resp_json.len(),
+            resp_json
+        );
+        let _ = stream.write_all(resp.as_bytes());
+    } else if first_line.starts_with("GET /api/netsec") {
+        let resp_json = collect_netsec_snapshot_json();
+        let resp = format!(
+            "HTTP/1.1 200 OK\r\nContent-Type: application/json; charset=utf-8\r\nX-Content-Type-Options: nosniff\r\nCache-Control: no-store\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+            resp_json.len(),
+            resp_json
+        );
+        let _ = stream.write_all(resp.as_bytes());
+    } else if first_line.starts_with("POST /api/open_file_location") {
+        let ok = if let Some(pid) = parse_query_u32(&first_line, "pid") {
+            if let Some(exe_path) = get_exe_path_for_pid(pid) {
+                if std::path::Path::new(&exe_path).is_file() {
+                    #[cfg(target_os = "windows")]
+                    {
+                        Command::new("explorer.exe")
+                            .arg(format!("/select,{}", exe_path))
+                            .spawn()
+                            .is_ok()
+                    }
+                    #[cfg(not(target_os = "windows"))]
+                    {
+                        false
+                    }
+                } else {
+                    false
+                }
+            } else {
+                false
+            }
+        } else {
+            false
+        };
+        let body = if ok {
+            r#"{"ok":true}"#
+        } else {
+            r#"{"ok":false}"#
+        };
+        let resp = format!(
+            "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nX-Content-Type-Options: nosniff\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+            body.len(),
+            body
+        );
+        let _ = stream.write_all(resp.as_bytes());
     } else if first_line.starts_with("POST /api/open_external") {
         let ext_url = parse_query_str(&first_line, "url")
             .map(|v| url_decode(&v))
             .unwrap_or_default();
+        let is_vt_ip = ext_url
+            .strip_prefix("https://www.virustotal.com/gui/ip-address/")
+            .map_or(false, |ip_s| ip_s.parse::<std::net::Ipv4Addr>().is_ok());
+        let is_vt_file = ext_url
+            .strip_prefix("https://www.virustotal.com/gui/file/")
+            .map_or(false, |h| h.len() == 64 && h.chars().all(|c| c.is_ascii_hexdigit()));
         let allowed_ext = (ext_url == "https://github.com/neverloselkb/coreFlow"
-            || ext_url.starts_with("https://github.com/neverloselkb/coreFlow/"))
+            || ext_url.starts_with("https://github.com/neverloselkb/coreFlow/")
+            || is_vt_ip
+            || is_vt_file)
             && ext_url.len() <= 512
             && !ext_url
                 .chars()
@@ -8474,6 +9284,187 @@ const INDEX_HTML: &str = r#"<!DOCTYPE html>
     word-break: keep-all;
   }
 
+  /* 네트워크 보안 모니터 (1단계: 실시간 연결 · 서명 검증 · 위험 탐지) */
+  .nd-subtab-bar {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 12px;
+    flex-wrap: wrap;
+    flex-shrink: 0;
+  }
+
+  .nd-subtab-group {
+    display: inline-flex;
+    align-items: center;
+    gap: 6px;
+    background: var(--bg-secondary);
+    border: 1px solid var(--border);
+    border-radius: 10px;
+    padding: 4px;
+  }
+
+  .nd-subtab-btn {
+    display: inline-flex;
+    align-items: center;
+    gap: 7px;
+    padding: 6px 13px;
+    border-radius: 7px;
+    border: none;
+    background: transparent;
+    color: var(--text-secondary);
+    font-size: 13px;
+    font-weight: 600;
+    cursor: pointer;
+    transition: background 0.14s ease, color 0.14s ease;
+  }
+
+  .nd-subtab-btn:hover {
+    color: var(--text-normal);
+    background: var(--bg-hover);
+  }
+
+  .nd-subtab-btn.active {
+    background: var(--bg-card);
+    color: var(--text-normal);
+    box-shadow: 0 1px 3px rgba(0, 0, 0, 0.22);
+  }
+
+  .ns-pill {
+    display: inline-flex;
+    align-items: center;
+    gap: 4px;
+    padding: 2px 8px;
+    border-radius: 999px;
+    font-size: 11px;
+    font-weight: 700;
+    white-space: nowrap;
+    font-variant-numeric: tabular-nums;
+  }
+
+  .ns-pill-high {
+    background: rgba(242, 63, 66, 0.16);
+    color: var(--red);
+    border: 1px solid rgba(242, 63, 66, 0.4);
+  }
+
+  .ns-pill-warn {
+    background: rgba(240, 178, 50, 0.15);
+    color: var(--yellow);
+    border: 1px solid rgba(240, 178, 50, 0.38);
+  }
+
+  .ns-pill-safe {
+    background: rgba(0, 200, 117, 0.12);
+    color: var(--green);
+    border: 1px solid rgba(0, 200, 117, 0.28);
+  }
+
+  .ns-pill-muted {
+    background: var(--bg-secondary);
+    color: var(--text-muted);
+    border: 1px solid var(--border);
+  }
+
+  .ns-filter-bar {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 10px;
+    flex-wrap: wrap;
+    flex-shrink: 0;
+  }
+
+  .ns-filter-pills {
+    display: flex;
+    align-items: center;
+    gap: 6px;
+    flex-wrap: wrap;
+  }
+
+  .ns-filter-btn {
+    padding: 5px 11px;
+    border-radius: 8px;
+    border: 1px solid var(--border);
+    background: var(--bg-secondary);
+    color: var(--text-secondary);
+    font-size: 12px;
+    font-weight: 600;
+    cursor: pointer;
+    transition: all 0.14s ease;
+  }
+
+  .ns-filter-btn:hover {
+    color: var(--text-normal);
+    border-color: var(--text-muted);
+  }
+
+  .ns-filter-btn.active {
+    background: var(--brand);
+    color: #fff;
+    border-color: var(--brand);
+  }
+
+  .ns-row-high {
+    background: rgba(242, 63, 66, 0.08);
+  }
+
+  .ns-row-warn {
+    background: rgba(240, 178, 50, 0.06);
+  }
+
+  .ns-path-sub {
+    display: block;
+    font-size: 11px;
+    color: var(--text-muted);
+    max-width: 280px;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+    margin-top: 2px;
+  }
+
+  .ns-reason-sub {
+    display: block;
+    font-size: 11px;
+    color: var(--text-secondary);
+    margin-top: 3px;
+    white-space: normal;
+    line-height: 1.3;
+  }
+
+  .ns-act-group {
+    display: inline-flex;
+    align-items: center;
+    gap: 4px;
+    flex-wrap: nowrap;
+  }
+
+  .ns-act-btn {
+    padding: 3px 7px;
+    border-radius: 6px;
+    border: 1px solid var(--border);
+    background: var(--bg-secondary);
+    color: var(--text-secondary);
+    font-size: 11px;
+    font-weight: 600;
+    cursor: pointer;
+    white-space: nowrap;
+    transition: all 0.12s ease;
+  }
+
+  .ns-act-btn:hover {
+    color: var(--text-normal);
+    border-color: var(--brand);
+    background: var(--bg-hover);
+  }
+
+  .ns-act-btn.danger:hover {
+    color: #fff;
+    background: var(--red);
+    border-color: var(--red);
+  }
+
   .strip-drive-list {
     display: inline-flex;
     align-items: center;
@@ -9917,8 +10908,62 @@ const INDEX_HTML: &str = r#"<!DOCTYPE html>
           </div>
         </div>
 
-        <!-- 하단 2열: 좌측 로컬 드라이브 용량 보드 / 우측 디스크 I/O 상위 프로세스 & 네트워크 인터페이스 -->
-        <div class="grid-main" style="grid-template-columns: minmax(0, 1.05fr) minmax(0, 1.2fr);">
+        <!-- 하단 뷰 전환 바: 네트워크 보안 모니터 / 드라이브 · 디스크 I/O -->
+        <div class="nd-subtab-bar">
+          <div class="nd-subtab-group">
+            <button class="nd-subtab-btn active" id="nd-subtab-security" onclick="switchNetDiskSubTab('security')">
+              <span>네트워크 보안 모니터</span>
+              <span class="ns-pill ns-pill-safe" id="nd-subtab-sec-badge">점검 중</span>
+            </button>
+            <button class="nd-subtab-btn" id="nd-subtab-disk" onclick="switchNetDiskSubTab('disk')">
+              <span>로컬 드라이브 · 디스크 I/O</span>
+            </button>
+          </div>
+          <div id="ns-summary-pills" style="display: flex; align-items: center; gap: 6px; flex-wrap: wrap;">
+            <span class="ns-pill ns-pill-muted" id="ns-stat-ext">외부 연결 0</span>
+            <span class="ns-pill ns-pill-muted" id="ns-stat-listen">열린 포트 0</span>
+            <span class="ns-pill ns-pill-muted" id="ns-stat-unsigned">미서명 외부 0</span>
+            <span class="ns-pill ns-pill-safe" id="ns-stat-risk">위험 0 · 주의 0</span>
+          </div>
+        </div>
+
+        <!-- 하단 뷰 A: 실시간 네트워크 보안 모니터 (TCP/UDP 연결 · 서명 검증 · 위험 탐지) -->
+        <div class="card" id="nd-panel-security" style="flex: 1 1 0; min-height: 0;">
+          <div class="ns-filter-bar">
+            <div class="ns-filter-pills">
+              <button class="ns-filter-btn active" id="ns-flt-all" onclick="setNetSecFilter('all')">전체</button>
+              <button class="ns-filter-btn" id="ns-flt-external" onclick="setNetSecFilter('external')">외부 연결</button>
+              <button class="ns-filter-btn" id="ns-flt-risk" onclick="setNetSecFilter('risk')">위험 · 주의</button>
+              <button class="ns-filter-btn" id="ns-flt-listen" onclick="setNetSecFilter('listen')">열린 포트 (LISTEN)</button>
+              <button class="ns-filter-btn" id="ns-flt-unsigned" onclick="setNetSecFilter('unsigned')">미서명</button>
+            </div>
+            <div style="display: flex; align-items: center; gap: 8px;">
+              <input type="text" id="ns-search-input" class="input" placeholder="프로세스명, IP, 포트 검색..." oninput="renderNetSecTable()" style="width: 220px; padding: 5px 10px; font-size: 12px;">
+              <button class="btn secondary" onclick="fetchNetSecNow(true)" style="padding: 5px 11px; font-size: 12px;">새로고침</button>
+            </div>
+          </div>
+          <div class="table-wrap" style="flex: 1 1 0; min-height: 0;">
+            <table>
+              <thead>
+                <tr>
+                  <th style="cursor:default; width: 128px;">위험도</th>
+                  <th style="cursor:default;">프로세스 · 실행 경로</th>
+                  <th style="cursor:default; width: 82px;">서명</th>
+                  <th style="cursor:default; width: 112px;">프로토콜 · 상태</th>
+                  <th style="cursor:default; width: 148px;">로컬 주소</th>
+                  <th style="cursor:default; width: 152px;">원격 주소</th>
+                  <th style="cursor:default; width: 196px;">즉각 대응</th>
+                </tr>
+              </thead>
+              <tbody id="ns-conns-tbody">
+                <tr><td colspan="7" style="text-align:center; padding: 28px; color: var(--text-muted);">실시간 TCP/UDP 연결 및 디지털 서명을 분석하는 중...</td></tr>
+              </tbody>
+            </table>
+          </div>
+        </div>
+
+        <!-- 하단 뷰 B: 좌측 로컬 드라이브 용량 보드 / 우측 디스크 I/O 상위 프로세스 & 네트워크 인터페이스 -->
+        <div class="grid-main hidden" id="nd-panel-disk" style="grid-template-columns: minmax(0, 1.05fr) minmax(0, 1.2fr);">
           <!-- 좌측: 드라이브별 용량 및 상태 -->
           <div class="card" style="min-height: 0; height: 100%;">
             <div class="card-header">
@@ -11677,6 +12722,10 @@ const INDEX_HTML: &str = r#"<!DOCTYPE html>
     const cardProc = document.getElementById('card-processes');
     const cardProd = document.getElementById('card-productivity');
 
+    if (tab !== 'netdisk') {
+      stopNetSecPolling();
+    }
+
     if (tab === 'overview') {
       document.getElementById('top-title').textContent = '통합 대시보드';
       document.getElementById('top-desc').textContent = 'CPU · GPU · 네트워크 · 게임 FPS 실시간 계측';
@@ -11708,8 +12757,8 @@ const INDEX_HTML: &str = r#"<!DOCTYPE html>
       cardProc.classList.remove('hidden');
       cardProd.classList.add('hidden');
     } else if (tab === 'netdisk') {
-      document.getElementById('top-title').textContent = '네트워크 · 디스크';
-      document.getElementById('top-desc').textContent = '다운로드/업로드 속도 · Ping/Jitter · 드라이브 용량 및 I/O';
+      document.getElementById('top-title').textContent = '네트워크 · 보안 · 디스크';
+      document.getElementById('top-desc').textContent = '실시간 속도 · Ping · TCP/UDP 보안 연결 및 서명 검증 · 디스크 I/O';
       secMetrics.classList.add('hidden');
       if (secNetdiskStrip) secNetdiskStrip.classList.add('hidden');
       secCores.classList.add('hidden');
@@ -11717,6 +12766,7 @@ const INDEX_HTML: &str = r#"<!DOCTYPE html>
       secGamelog.classList.add('hidden');
       if (secNetdisk) secNetdisk.classList.remove('hidden');
       renderNetDiskDashboard();
+      startNetSecPolling();
     } else if (tab === 'gamelog') {
       document.getElementById('top-title').textContent = '게임 플레이 기록';
       document.getElementById('top-desc').textContent = '게임별 실행 시간 기록 및 최근 플레이 통계';
@@ -11974,6 +13024,249 @@ const INDEX_HTML: &str = r#"<!DOCTYPE html>
           </tr>
         `;
       }).join('');
+    }
+  }
+
+  // ==================== 실시간 네트워크 보안 모니터 (1단계: TCP/UDP · 서명 검증 · 위험 탐지) ====================
+  let activeNetDiskSubTab = 'security';
+  let activeNetSecFilter = 'all';
+  let lastNetSecData = null;
+  let netSecPollTimer = null;
+  let netSecInFlight = false;
+
+  function switchNetDiskSubTab(sub) {
+    activeNetDiskSubTab = sub === 'disk' ? 'disk' : 'security';
+    const btnSec = document.getElementById('nd-subtab-security');
+    const btnDisk = document.getElementById('nd-subtab-disk');
+    const panelSec = document.getElementById('nd-panel-security');
+    const panelDisk = document.getElementById('nd-panel-disk');
+    if (btnSec) btnSec.classList.toggle('active', activeNetDiskSubTab === 'security');
+    if (btnDisk) btnDisk.classList.toggle('active', activeNetDiskSubTab === 'disk');
+    if (panelSec) panelSec.classList.toggle('hidden', activeNetDiskSubTab !== 'security');
+    if (panelDisk) panelDisk.classList.toggle('hidden', activeNetDiskSubTab !== 'disk');
+    if (activeNetDiskSubTab === 'security') {
+      fetchNetSecNow(false);
+    }
+  }
+
+  function setNetSecFilter(flt) {
+    activeNetSecFilter = flt;
+    ['all', 'external', 'risk', 'listen', 'unsigned'].forEach(k => {
+      const btn = document.getElementById('ns-flt-' + k);
+      if (btn) btn.classList.toggle('active', k === flt);
+    });
+    renderNetSecTable();
+  }
+
+  function startNetSecPolling() {
+    fetchNetSecNow(false);
+    if (!netSecPollTimer) {
+      netSecPollTimer = setInterval(() => {
+        if (activeMainTab === 'netdisk') {
+          fetchNetSecNow(false);
+        }
+      }, 2000);
+    }
+  }
+
+  function stopNetSecPolling() {
+    if (netSecPollTimer) {
+      clearInterval(netSecPollTimer);
+      netSecPollTimer = null;
+    }
+  }
+
+  async function fetchNetSecNow(manualToast) {
+    if (netSecInFlight) return;
+    netSecInFlight = true;
+    try {
+      const res = await apiFetch('/api/netsec');
+      if (!res.ok) return;
+      const data = await res.json();
+      if (data && data.ok) {
+        lastNetSecData = data;
+        updateNetSecSummary(data);
+        renderNetSecTable();
+        if (manualToast) {
+          showToast(`네트워크 연결 ${fmtNum(data.total_conns)}건 점검 완료`);
+        }
+      }
+    } catch (e) {
+      // 일시적 통신 실패 무시
+    } finally {
+      netSecInFlight = false;
+    }
+  }
+
+  function updateNetSecSummary(data) {
+    const extEl = document.getElementById('ns-stat-ext');
+    const listenEl = document.getElementById('ns-stat-listen');
+    const unsigEl = document.getElementById('ns-stat-unsigned');
+    const riskEl = document.getElementById('ns-stat-risk');
+    const tabBadge = document.getElementById('nd-subtab-sec-badge');
+
+    const high = Number(data.high_risk_count || 0);
+    const warn = Number(data.warn_count || 0);
+    const unsig = Number(data.unsigned_ext_count || 0);
+
+    if (extEl) extEl.textContent = `외부 연결 ${fmtNum(data.external_conns || 0)}`;
+    if (listenEl) listenEl.textContent = `열린 포트 ${fmtNum(data.listen_ports || 0)}`;
+    if (unsigEl) {
+      unsigEl.textContent = `미서명 외부 ${fmtNum(unsig)}`;
+      unsigEl.className = unsig > 0 ? 'ns-pill ns-pill-warn' : 'ns-pill ns-pill-muted';
+    }
+    if (riskEl) {
+      riskEl.textContent = `위험 ${fmtNum(high)} · 주의 ${fmtNum(warn)}`;
+      riskEl.className = high > 0 ? 'ns-pill ns-pill-high' : (warn > 0 ? 'ns-pill ns-pill-warn' : 'ns-pill ns-pill-safe');
+    }
+    if (tabBadge) {
+      if (high > 0) {
+        tabBadge.textContent = `위험 ${high}`;
+        tabBadge.className = 'ns-pill ns-pill-high';
+      } else if (warn > 0) {
+        tabBadge.textContent = `주의 ${warn}`;
+        tabBadge.className = 'ns-pill ns-pill-warn';
+      } else {
+        tabBadge.textContent = '정상';
+        tabBadge.className = 'ns-pill ns-pill-safe';
+      }
+    }
+  }
+
+  function renderNetSecTable() {
+    const tbody = document.getElementById('ns-conns-tbody');
+    if (!tbody || !lastNetSecData) return;
+
+    const query = (document.getElementById('ns-search-input')?.value || '').trim().toLowerCase();
+    const selfPid = Number(lastNetSecData.self_pid || 0);
+    const conns = lastNetSecData.connections || [];
+
+    const filtered = conns.filter(c => {
+      if (activeNetSecFilter === 'external' && !c.is_external) return false;
+      if (activeNetSecFilter === 'risk' && c.risk !== 'high' && c.risk !== 'warn') return false;
+      if (activeNetSecFilter === 'listen' && c.state !== 'LISTEN' && c.proto !== 'UDP') return false;
+      if (activeNetSecFilter === 'unsigned' && c.sig !== 'unsigned' && c.sig !== 'invalid') return false;
+      if (query) {
+        const hay = `${c.name} ${c.pid} ${c.exe_path} ${c.local_ip}:${c.local_port} ${c.remote_ip}:${c.remote_port} ${c.state} ${c.reason}`.toLowerCase();
+        if (!hay.includes(query)) return false;
+      }
+      return true;
+    });
+
+    if (filtered.length === 0) {
+      tbody.innerHTML = `<tr><td colspan="7" style="text-align:center; padding: 28px; color: var(--text-muted);">조건에 해당하는 활성 네트워크 연결이 없습니다.</td></tr>`;
+      return;
+    }
+
+    tbody.innerHTML = filtered.slice(0, 200).map(c => {
+      const rowCls = c.risk === 'high' ? 'ns-row-high' : (c.risk === 'warn' ? 'ns-row-warn' : '');
+      const riskPill = c.risk === 'high'
+        ? `<span class="ns-pill ns-pill-high">위험</span>`
+        : (c.risk === 'warn'
+            ? `<span class="ns-pill ns-pill-warn">주의</span>`
+            : `<span class="ns-pill ns-pill-safe">정상</span>`);
+      const reasonHtml = c.reason ? `<span class="ns-reason-sub">${escapeHtml(c.reason)}</span>` : '';
+
+      let sigPill = `<span class="ns-pill ns-pill-muted">확인불가</span>`;
+      if (c.sig === 'signed') sigPill = `<span class="ns-pill ns-pill-safe">서명됨</span>`;
+      else if (c.sig === 'unsigned') sigPill = `<span class="ns-pill ns-pill-warn">미서명</span>`;
+      else if (c.sig === 'invalid') sigPill = `<span class="ns-pill ns-pill-high">서명오류</span>`;
+      else if (c.sig === 'system') sigPill = `<span class="ns-pill ns-pill-muted">시스템</span>`;
+
+      const localAddr = `${c.local_ip}:${c.local_port}`;
+      const remoteAddr = c.remote_ip === '*' ? '*:*' : `${c.remote_ip}:${c.remote_port}`;
+      const remoteStyle = c.is_external ? 'color: var(--text-normal); font-weight: 700;' : 'color: var(--text-muted);';
+
+      const canKill = c.pid > 4 && c.pid !== selfPid;
+      const hasPath = !!c.exe_path;
+      const acts = [];
+      if (c.is_external) {
+        acts.push(`<button class="ns-act-btn" onclick="openVtIp('${escapeJsStr(c.remote_ip)}')" title="VirusTotal에서 원격 IP 평판 조회">VT IP</button>`);
+      }
+      if (hasPath) {
+        acts.push(`<button class="ns-act-btn" onclick="openVtFileByPid(${c.pid}, '${escapeJsStr(c.name)}')" title="실행 파일 SHA-256 해시로 VirusTotal 조회">VT 파일</button>`);
+        acts.push(`<button class="ns-act-btn" onclick="openFileLocationByPid(${c.pid})" title="탐색기에서 실행 파일 위치 열기">폴더</button>`);
+      }
+      if (canKill) {
+        acts.push(`<button class="ns-act-btn danger" onclick="killNetSecProc(${c.pid}, '${escapeJsStr(c.name)}')" title="프로세스 강제 종료">종료</button>`);
+      }
+
+      return `
+        <tr class="${rowCls}">
+          <td>${riskPill}${reasonHtml}</td>
+          <td>
+            <div style="display:flex; align-items:center; gap:6px; font-weight:700;">
+              ${procIconHtml(c.name, 16)}
+              <span>${escapeHtml(c.name)}</span>
+              <span style="font-size:11px; color:var(--text-muted); font-weight:500; font-variant-numeric:tabular-nums;">PID ${c.pid}</span>
+            </div>
+            ${hasPath ? `<span class="ns-path-sub" title="${escapeHtml(c.exe_path)}">${escapeHtml(c.exe_path)}</span>` : ''}
+          </td>
+          <td>${sigPill}</td>
+          <td style="font-variant-numeric: tabular-nums; font-size: 12px;">
+            <span style="font-weight:700;">${escapeHtml(c.proto)}</span>
+            <span style="color: var(--text-muted); margin-left: 4px;">${escapeHtml(c.state)}</span>
+          </td>
+          <td style="font-variant-numeric: tabular-nums; font-size: 12px; color: var(--text-secondary);">${escapeHtml(localAddr)}</td>
+          <td style="font-variant-numeric: tabular-nums; font-size: 12px; ${remoteStyle}">${escapeHtml(remoteAddr)}</td>
+          <td><div class="ns-act-group">${acts.join('')}</div></td>
+        </tr>
+      `;
+    }).join('');
+  }
+
+  function openVtIp(ip) {
+    if (!ip || !/^\d{1,3}(\.\d{1,3}){3}$/.test(ip)) return;
+    const url = `https://www.virustotal.com/gui/ip-address/${ip}`;
+    apiFetch(`/api/open_external?url=${encodeURIComponent(url)}`, { method: 'POST' })
+      .then(() => showToast(`VirusTotal IP 조회 열기: ${ip}`))
+      .catch(() => {});
+  }
+
+  async function openVtFileByPid(pid, name) {
+    try {
+      showToast(`${name} SHA-256 해시 계산 중...`);
+      const res = await apiFetch(`/api/netsec_hash?pid=${pid}`);
+      const data = await res.json();
+      if (!data || !data.ok || !data.sha256) {
+        showToast(data?.error || '파일 해시를 계산할 수 없습니다.');
+        return;
+      }
+      const url = `https://www.virustotal.com/gui/file/${data.sha256}`;
+      await apiFetch(`/api/open_external?url=${encodeURIComponent(url)}`, { method: 'POST' });
+      showToast(`VirusTotal 파일 조회 열기 (${data.sha256.slice(0, 12)}...)`);
+    } catch (e) {
+      showToast('파일 해시 조회 중 오류가 발생했습니다.');
+    }
+  }
+
+  async function openFileLocationByPid(pid) {
+    try {
+      const res = await apiFetch(`/api/open_file_location?pid=${pid}`, { method: 'POST' });
+      const data = await res.json();
+      if (data && data.ok) {
+        showToast('탐색기에서 실행 파일 위치를 열었습니다.');
+      } else {
+        showToast('실행 파일 경로를 열 수 없습니다. (권한 또는 경로 확인)');
+      }
+    } catch (e) {
+      showToast('파일 위치 열기에 실패했습니다.');
+    }
+  }
+
+  async function killNetSecProc(pid, name) {
+    if (!confirm(`[네트워크 보안] ${name} (PID: ${pid}) 프로세스를 즉시 종료할까요?`)) return;
+    try {
+      const res = await apiFetch(`/api/kill?pid=${pid}`, { method: 'POST' });
+      const data = await res.json();
+      if (data && data.ok) {
+        showToast(`${name} (PID ${pid}) 프로세스를 종료했습니다.`);
+        setTimeout(() => fetchNetSecNow(false), 350);
+      } else {
+        showToast(`${name} 종료 실패 (시스템 보호 프로세스 또는 관리자 권한 필요)`);
+      }
+    } catch (e) {
+      showToast('프로세스 종료 요청에 실패했습니다.');
     }
   }
 
