@@ -3220,7 +3220,7 @@ fn get_windows_firewall_enabled_cached() -> bool {
     true
 }
 
-fn get_netsec_alert_summary() -> (u32, u64, String, usize, bool, usize) {
+fn get_netsec_alert_summary() -> (u32, u64, String, usize, bool, usize, bool) {
     let (unread, seq, msg) = if let Ok(g) = get_netsec_event_store().lock() {
         (g.unread_alerts, g.latest_alert_seq, g.latest_alert_msg.clone())
     } else {
@@ -3228,8 +3228,11 @@ fn get_netsec_alert_summary() -> (u32, u64, String, usize, bool, usize) {
     };
     let fw_rules = get_fw_rule_store().lock().map(|g| g.len()).unwrap_or(0);
     let fw_enabled = get_windows_firewall_enabled_cached();
-    let threat_db_cnt = get_threat_db_meta().0;
-    (unread, seq, msg, fw_rules, fw_enabled, threat_db_cnt)
+    let (threat_db_cnt, threat_updated_ts, _) = get_threat_db_meta();
+    let threat_db_stale = threat_db_cnt == 0
+        || threat_updated_ts == 0
+        || now_secs().saturating_sub(threat_updated_ts) >= 86_400;
+    (unread, seq, msg, fw_rules, fw_enabled, threat_db_cnt, threat_db_stale)
 }
 
 fn ack_netsec_alerts() {
@@ -6390,9 +6393,9 @@ impl StatsCollector {
             0.0
         };
 
-        let (netsec_unread, netsec_alert_seq, netsec_alert_msg, netsec_fw_rules, netsec_fw_enabled, netsec_threat_db) = get_netsec_alert_summary();
+        let (netsec_unread, netsec_alert_seq, netsec_alert_msg, netsec_fw_rules, netsec_fw_enabled, netsec_threat_db, netsec_threat_stale) = get_netsec_alert_summary();
         let new_json = format!(
-            r#"{{"cpu":{:.1},"cpu_temp_c":{},"cores":[{}],"total_mem":{},"used_mem":{},"total_swap":{},"used_swap":{},"uptime":{},"cpu_brand":"{}","os_name":"{}","user_name":"{}","startup_enabled":{},"theme":{{"is_light":{},"accent":"{}","accent_rgb":"{}"}},"gpu":{{"name":"{}","usage":{:.1},"vram_used_mb":{:.0},"vram_total_mb":{:.0},"temp_c":{:.1},"power_w":{:.1},"clock_mhz":{}}},"net":{{"rx_mb_s":{:.3},"tx_mb_s":{:.3},"rx_mbps":{:.2},"tx_mbps":{:.2},"rx_total_gb":{:.2},"tx_total_gb":{:.2},"iface":"{}","ping_ms":{:.1},"jitter_ms":{:.1},"online":{},"ping_target":"{}","is_game_ping":{},"game_server_ip":"{}","game_server_port":{},"interfaces":[{}]}},"netsec_alert":{{"unread":{},"seq":{},"msg":"{}","fw_rules":{},"fw_enabled":{},"threat_db":{}}},"disk_io":{{"read_mb_s":{:.2},"write_mb_s":{:.2}}},"disks":[{}],"game":{{"active":{},"name":"{}","exe":"{}","pid":{},"cpu":{:.1},"mem_mb":{:.1},"run_secs":{},"session_id":"{}","fps":{:.1},"frame_ms":{:.2},"low_1pct_fps":{:.1}}},"game_logs":[{}],"processes":[{}]}}"#,
+            r#"{{"cpu":{:.1},"cpu_temp_c":{},"cores":[{}],"total_mem":{},"used_mem":{},"total_swap":{},"used_swap":{},"uptime":{},"cpu_brand":"{}","os_name":"{}","user_name":"{}","startup_enabled":{},"theme":{{"is_light":{},"accent":"{}","accent_rgb":"{}"}},"gpu":{{"name":"{}","usage":{:.1},"vram_used_mb":{:.0},"vram_total_mb":{:.0},"temp_c":{:.1},"power_w":{:.1},"clock_mhz":{}}},"net":{{"rx_mb_s":{:.3},"tx_mb_s":{:.3},"rx_mbps":{:.2},"tx_mbps":{:.2},"rx_total_gb":{:.2},"tx_total_gb":{:.2},"iface":"{}","ping_ms":{:.1},"jitter_ms":{:.1},"online":{},"ping_target":"{}","is_game_ping":{},"game_server_ip":"{}","game_server_port":{},"interfaces":[{}]}},"netsec_alert":{{"unread":{},"seq":{},"msg":"{}","fw_rules":{},"fw_enabled":{},"threat_db":{},"threat_db_stale":{}}},"disk_io":{{"read_mb_s":{:.2},"write_mb_s":{:.2}}},"disks":[{}],"game":{{"active":{},"name":"{}","exe":"{}","pid":{},"cpu":{:.1},"mem_mb":{:.1},"run_secs":{},"session_id":"{}","fps":{:.1},"frame_ms":{:.2},"low_1pct_fps":{:.1}}},"game_logs":[{}],"processes":[{}]}}"#,
             global_cpu,
             cpu_temp_json,
             cpus.join(","),
@@ -6436,6 +6439,7 @@ impl StatsCollector {
             netsec_fw_rules,
             netsec_fw_enabled,
             netsec_threat_db,
+            netsec_threat_stale,
             disk_read_mb_s,
             disk_write_mb_s,
             disks_json.join(","),
@@ -12173,7 +12177,7 @@ const INDEX_HTML: &str = r#"<!DOCTYPE html>
             <span style="color: var(--text-muted);" id="strip-disk-summary">
               드라이브 스캔 중...
             </span>
-            <span id="strip-netsec-wrap" style="display: inline-flex; align-items: center; gap: 5px; font-weight: 700; color: var(--green);">
+            <span id="strip-netsec-wrap" onclick="event.stopPropagation(); openSecurityFromMiniHud();" style="display: inline-flex; align-items: center; gap: 5px; font-weight: 700; color: var(--green); cursor: pointer;" title="클릭하여 네트워크 보안 · 위협 DB 화면 열기">
               <span id="strip-netsec-val">보안 안전 · 방화벽 ON</span>
             </span>
           </div>
@@ -12205,7 +12209,7 @@ const INDEX_HTML: &str = r#"<!DOCTYPE html>
             <span class="num-val" id="strip-grid-drives" style="font-size: 11px;">스캔 중...</span>
             <span class="num-sub" id="strip-grid-drives-sub">여유 공간</span>
           </div>
-          <div class="num-cell">
+          <div class="num-cell" onclick="event.stopPropagation(); openSecurityFromMiniHud();" style="cursor: pointer;" title="클릭하여 네트워크 보안 · 위협 DB 화면 열기">
             <span class="num-lbl">보안 · 방화벽</span>
             <span class="num-val" id="strip-grid-sec" style="color: var(--green);">안전</span>
             <span class="num-sub" id="strip-grid-sec-sub">방화벽 ON · 차단 0</span>
@@ -15137,12 +15141,14 @@ const INDEX_HTML: &str = r#"<!DOCTYPE html>
   }
 
   function openSecurityFromMiniHud() {
-    const hasUnread = lastStatsData && lastStatsData.raw && lastStatsData.raw.netsec_alert && Number(lastStatsData.raw.netsec_alert.unread || 0) > 0;
+    const alertObj = lastStatsData && lastStatsData.raw && lastStatsData.raw.netsec_alert;
+    const hasUnread = alertObj && Number(alertObj.unread || 0) > 0;
+    const needsPosture = alertObj && (alertObj.fw_enabled === false || alertObj.threat_db_stale === true);
     if (isMiniHud) {
       toggleMiniHud();
     }
     switchTab('netdisk');
-    switchNetDiskSubTab(hasUnread ? 'events' : 'security');
+    switchNetDiskSubTab(hasUnread ? 'events' : (needsPosture ? 'posture' : 'security'));
   }
 
   function handleNetSecLiveAlert(alertObj) {
@@ -15152,6 +15158,7 @@ const INDEX_HTML: &str = r#"<!DOCTYPE html>
     const fwRules = Number(alertObj.fw_rules || 0);
     const fwEnabled = alertObj.fw_enabled !== false;
     const threatDb = Number(alertObj.threat_db || 0);
+    const threatStale = alertObj.threat_db_stale === true;
     updateNetSecUnreadBadges(unread);
 
     // 1. 통합 대시보드 요약 바 (차트형 + 그리드형) 갱신
@@ -15160,24 +15167,41 @@ const INDEX_HTML: &str = r#"<!DOCTYPE html>
     const gridSec = document.getElementById('strip-grid-sec');
     const gridSecSub = document.getElementById('strip-grid-sec-sub');
     let statusText = '안전';
+    let mhStatusText = '안전';
     let statusColor = 'var(--green)';
     if (!fwEnabled) {
       statusText = '방화벽 OFF';
+      mhStatusText = '방화벽 OFF';
       statusColor = 'var(--red)';
     } else if (unread > 0) {
       statusText = `알림 ${unread}건`;
+      mhStatusText = `알림 ${unread}건`;
       statusColor = 'var(--red)';
+    } else if (threatStale) {
+      statusText = 'DB 갱신 필요';
+      mhStatusText = 'DB 갱신';
+      statusColor = 'var(--yellow)';
     }
     if (stripWrap) stripWrap.style.color = statusColor;
     if (stripVal) {
-      stripVal.textContent = `보안 ${statusText} · 방화벽 ${fwEnabled ? 'ON' : 'OFF'}${fwRules > 0 ? ` · 차단 ${fwRules}` : ''}`;
+      if (!fwEnabled) {
+        stripVal.textContent = '보안 경고 · 방화벽 OFF (클릭 점검)';
+      } else if (unread > 0) {
+        stripVal.textContent = `보안 알림 ${unread}건 · 방화벽 ON${fwRules > 0 ? ` · 차단 ${fwRules}` : ''}`;
+      } else if (threatStale) {
+        stripVal.textContent = `방화벽 ON · 위협 DB ${threatDb === 0 ? '동기화 필요' : '갱신 필요'} (클릭)`;
+      } else {
+        stripVal.textContent = `보안 안전 · 방화벽 ON${fwRules > 0 ? ` · 차단 ${fwRules}` : ''}`;
+      }
     }
     if (gridSec) {
       gridSec.textContent = statusText;
       gridSec.style.color = statusColor;
     }
     if (gridSecSub) {
-      gridSecSub.textContent = `방화벽 ${fwEnabled ? 'ON' : 'OFF'} · 차단 ${fwRules}`;
+      gridSecSub.textContent = threatStale && fwEnabled && unread === 0
+        ? `위협 DB ${threatDb === 0 ? '동기화' : '업데이트'} 클릭`
+        : `방화벽 ${fwEnabled ? 'ON' : 'OFF'} · 차단 ${fwRules}`;
     }
 
     // 2. 미니 HUD 보안 · 방화벽 타일 갱신
@@ -15187,7 +15211,7 @@ const INDEX_HTML: &str = r#"<!DOCTYPE html>
     const mhSub2 = document.getElementById('mh-sec-sub2');
     if (mhFw) mhFw.textContent = `차단 ${fwRules}`;
     if (mhVal) {
-      mhVal.textContent = statusText;
+      mhVal.textContent = mhStatusText;
       mhVal.style.color = statusColor;
     }
     if (mhSub1) {
@@ -15195,9 +15219,16 @@ const INDEX_HTML: &str = r#"<!DOCTYPE html>
       mhSub1.style.color = fwEnabled ? '' : 'var(--red)';
     }
     if (mhSub2) {
-      mhSub2.textContent = unread > 0
-        ? `새 알림 ${unread}건 · 클릭`
-        : (threatDb > 0 ? `감시 DB ${fmtNum(threatDb)}개` : '클릭하여 점검');
+      if (unread > 0) {
+        mhSub2.textContent = `새 알림 ${unread}건 · 클릭`;
+        mhSub2.style.color = 'var(--red)';
+      } else if (threatStale) {
+        mhSub2.textContent = threatDb === 0 ? '위협DB 동기화 필요' : '위협DB 24h 경과·갱신';
+        mhSub2.style.color = 'var(--yellow)';
+      } else {
+        mhSub2.textContent = `감시 DB ${fmtNum(threatDb)}개`;
+        mhSub2.style.color = '';
+      }
     }
 
     if (lastSeenNetSecAlertSeq < 0) {
