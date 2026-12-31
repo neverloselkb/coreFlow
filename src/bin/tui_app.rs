@@ -6719,11 +6719,17 @@ fn handle_client(
         let resp_json = if let Some(pid) = parse_query_u32(&first_line, "pid") {
             if let Some(exe_path) = get_exe_path_for_pid(pid) {
                 match compute_file_sha256_cached(&exe_path) {
-                    Ok(hash) => format!(
-                        r#"{{"ok":true,"sha256":"{}","path":"{}"}}"#,
-                        hash,
-                        json_escape(&exe_path)
-                    ),
+                    Ok(hash) => {
+                        let size_bytes = std::fs::metadata(&exe_path).map(|m| m.len()).unwrap_or(0);
+                        let sig = verify_executable_signature(&exe_path);
+                        format!(
+                            r#"{{"ok":true,"sha256":"{}","path":"{}","size_bytes":{},"sig":"{}"}}"#,
+                            hash,
+                            json_escape(&exe_path),
+                            size_bytes,
+                            sig
+                        )
+                    }
                     Err(e) => format!(r#"{{"ok":false,"error":"{}"}}"#, json_escape(&e)),
                 }
             } else {
@@ -6749,11 +6755,15 @@ fn handle_client(
     } else if first_line.starts_with("POST /api/open_file_location") {
         let ok = if let Some(pid) = parse_query_u32(&first_line, "pid") {
             if let Some(exe_path) = get_exe_path_for_pid(pid) {
-                if std::path::Path::new(&exe_path).is_file() {
+                let clean_path = exe_path.strip_prefix(r"\\?\").unwrap_or(&exe_path);
+                if std::path::Path::new(clean_path).is_file()
+                    && !clean_path.contains('"')
+                    && !clean_path.chars().any(|c| c.is_control())
+                {
                     #[cfg(target_os = "windows")]
                     {
                         Command::new("explorer.exe")
-                            .arg(format!("/select,{}", exe_path))
+                            .raw_arg(format!("/select,\"{}\"", clean_path))
                             .spawn()
                             .is_ok()
                     }
@@ -6791,10 +6801,12 @@ fn handle_client(
         let is_vt_file = ext_url
             .strip_prefix("https://www.virustotal.com/gui/file/")
             .map_or(false, |h| h.len() == 64 && h.chars().all(|c| c.is_ascii_hexdigit()));
+        let is_vt_upload = ext_url == "https://www.virustotal.com/gui/home/upload";
         let allowed_ext = (ext_url == "https://github.com/neverloselkb/coreFlow"
             || ext_url.starts_with("https://github.com/neverloselkb/coreFlow/")
             || is_vt_ip
-            || is_vt_file)
+            || is_vt_file
+            || is_vt_upload)
             && ext_url.len() <= 512
             && !ext_url
                 .chars()
@@ -11380,6 +11392,38 @@ const INDEX_HTML: &str = r#"<!DOCTYPE html>
     </div>
   </div>
 
+  <!-- 네트워크 보안: 실행 파일 SHA-256 해시 & VirusTotal 검사 모달 -->
+  <div id="netsec-file-modal" class="hidden" onclick="if(event.target===this) closeNetSecFileModal()" style="position:fixed; inset:0; z-index:2200; background:rgba(0,0,0,0.62); backdrop-filter:blur(4px); display:flex; align-items:center; justify-content:center; padding:20px;">
+    <div class="card" style="width:100%; max-width:560px; padding:20px 22px; gap:14px; box-shadow:0 20px 50px rgba(0,0,0,0.5);">
+      <div style="display:flex; align-items:center; justify-content:space-between; gap:12px;">
+        <div style="display:flex; align-items:center; gap:8px;">
+          <span style="font-size:16px; font-weight:800; color:var(--text-normal);" id="ns-modal-title">파일 보안 평판 검사</span>
+          <span class="ns-pill ns-pill-muted" id="ns-modal-sig">확인 중</span>
+        </div>
+        <button class="btn ghost" onclick="closeNetSecFileModal()" style="padding:4px 10px;">닫기</button>
+      </div>
+      <div style="display:flex; flex-direction:column; gap:8px; font-size:12px; color:var(--text-secondary);">
+        <div><strong style="color:var(--text-normal);">실행 경로:</strong> <span id="ns-modal-path" style="word-break:break-all;">-</span></div>
+        <div><strong style="color:var(--text-normal);">파일 크기:</strong> <span id="ns-modal-size">-</span></div>
+        <div>
+          <strong style="color:var(--text-normal);">SHA-256 해시:</strong>
+          <div style="display:flex; align-items:center; gap:6px; margin-top:4px;">
+            <code id="ns-modal-hash" style="flex:1; padding:7px 9px; border-radius:7px; background:var(--bg-secondary); border:1px solid var(--border); font-size:11px; color:var(--text-normal); word-break:break-all; user-select:all;">-</code>
+            <button class="btn secondary" onclick="copyNetSecHash()" style="padding:6px 10px; font-size:11px; flex-shrink:0;">복사</button>
+          </div>
+        </div>
+      </div>
+      <div style="padding:10px 12px; border-radius:8px; background:rgba(240,178,50,0.08); border:1px solid rgba(240,178,50,0.28); font-size:12px; color:var(--text-secondary); line-height:1.5;">
+        VirusTotal은 해당 빌드의 파일이 이미 분석된 이력이 있을 때만 해시 조회 결과를 보여줍니다. 최신 업데이트나 자체 빌드 파일은 <strong>Item not found</strong>가 표시될 수 있으며, 이 경우 아래 <strong>파일 폴더 열기</strong> 후 <strong>VT 직접 업로드</strong> 페이지에 파일을 드래그해 정밀 스캔할 수 있습니다.
+      </div>
+      <div style="display:flex; align-items:center; justify-content:flex-end; gap:8px; flex-wrap:wrap;">
+        <button class="btn secondary" onclick="openFileLocationByPid(netSecModalState.pid)" style="font-size:12px;">파일 폴더 열기</button>
+        <button class="btn secondary" onclick="openVtUploadPage()" style="font-size:12px;">VT 직접 업로드 열기</button>
+        <button class="btn" onclick="openVtHashReport()" style="font-size:12px;">VT 해시 조회 열기</button>
+      </div>
+    </div>
+  </div>
+
   <!-- 원하는 하드웨어 모니터링 선택 & 미니 HUD(박스형/가로바) 맞춤 설정 오버레이 -->
   <div id="uisettings-overlay" class="detail-overlay hidden">
     <div class="detail-header">
@@ -13223,6 +13267,37 @@ const INDEX_HTML: &str = r#"<!DOCTYPE html>
       .catch(() => {});
   }
 
+  let netSecModalState = { pid: 0, name: '', sha256: '', path: '' };
+
+  function closeNetSecFileModal() {
+    const modal = document.getElementById('netsec-file-modal');
+    if (modal) modal.classList.add('hidden');
+  }
+
+  function copyNetSecHash() {
+    if (!netSecModalState.sha256) return;
+    if (navigator.clipboard && navigator.clipboard.writeText) {
+      navigator.clipboard.writeText(netSecModalState.sha256)
+        .then(() => showToast('SHA-256 해시를 클립보드에 복사했습니다.'))
+        .catch(() => showToast('클립보드 복사에 실패했습니다.'));
+    }
+  }
+
+  function openVtHashReport() {
+    if (!netSecModalState.sha256) return;
+    const url = `https://www.virustotal.com/gui/file/${netSecModalState.sha256}`;
+    apiFetch(`/api/open_external?url=${encodeURIComponent(url)}`, { method: 'POST' })
+      .then(() => showToast('VirusTotal 해시 조회 페이지를 열었습니다.'))
+      .catch(() => {});
+  }
+
+  function openVtUploadPage() {
+    const url = 'https://www.virustotal.com/gui/home/upload';
+    apiFetch(`/api/open_external?url=${encodeURIComponent(url)}`, { method: 'POST' })
+      .then(() => showToast('VirusTotal 파일 업로드 페이지를 열었습니다.'))
+      .catch(() => {});
+  }
+
   async function openVtFileByPid(pid, name) {
     try {
       showToast(`${name} SHA-256 해시 계산 중...`);
@@ -13232,9 +13307,34 @@ const INDEX_HTML: &str = r#"<!DOCTYPE html>
         showToast(data?.error || '파일 해시를 계산할 수 없습니다.');
         return;
       }
-      const url = `https://www.virustotal.com/gui/file/${data.sha256}`;
-      await apiFetch(`/api/open_external?url=${encodeURIComponent(url)}`, { method: 'POST' });
-      showToast(`VirusTotal 파일 조회 열기 (${data.sha256.slice(0, 12)}...)`);
+      netSecModalState = { pid, name, sha256: data.sha256, path: data.path || '' };
+      const titleEl = document.getElementById('ns-modal-title');
+      const sigEl = document.getElementById('ns-modal-sig');
+      const pathEl = document.getElementById('ns-modal-path');
+      const sizeEl = document.getElementById('ns-modal-size');
+      const hashEl = document.getElementById('ns-modal-hash');
+      if (titleEl) titleEl.textContent = `${name} 보안 검사`;
+      if (pathEl) pathEl.textContent = data.path || '-';
+      const szMb = Number(data.size_bytes || 0) / (1024 * 1024);
+      if (sizeEl) sizeEl.textContent = `${szMb >= 1 ? szMb.toFixed(2) + ' MB' : fmtNum(Math.round(Number(data.size_bytes || 0) / 1024)) + ' KB'} (${fmtNum(data.size_bytes || 0)} bytes)`;
+      if (hashEl) hashEl.textContent = data.sha256;
+      if (sigEl) {
+        if (data.sig === 'signed') {
+          sigEl.textContent = '디지털 서명 확인됨';
+          sigEl.className = 'ns-pill ns-pill-safe';
+        } else if (data.sig === 'unsigned') {
+          sigEl.textContent = '미서명 파일';
+          sigEl.className = 'ns-pill ns-pill-warn';
+        } else if (data.sig === 'invalid') {
+          sigEl.textContent = '서명 오류/변조';
+          sigEl.className = 'ns-pill ns-pill-high';
+        } else {
+          sigEl.textContent = '서명 확인불가';
+          sigEl.className = 'ns-pill ns-pill-muted';
+        }
+      }
+      const modal = document.getElementById('netsec-file-modal');
+      if (modal) modal.classList.remove('hidden');
     } catch (e) {
       showToast('파일 해시 조회 중 오류가 발생했습니다.');
     }
