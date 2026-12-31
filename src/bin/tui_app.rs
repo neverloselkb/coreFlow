@@ -333,6 +333,29 @@ extern "system" {
 }
 
 #[cfg(target_os = "windows")]
+#[repr(C)]
+struct SockAddrIn {
+    sin_family: u16,
+    sin_port: u16,
+    sin_addr: [u8; 4],
+    sin_zero: [u8; 8],
+}
+
+#[cfg(target_os = "windows")]
+#[link(name = "Ws2_32")]
+extern "system" {
+    fn getnameinfo(
+        pSockaddr: *const SockAddrIn,
+        SockaddrLength: i32,
+        pNodeBuffer: *mut u8,
+        NodeBufferSize: u32,
+        pServiceBuffer: *mut u8,
+        ServiceBufferSize: u32,
+        Flags: i32,
+    ) -> i32;
+}
+
+#[cfg(target_os = "windows")]
 #[link(name = "Wintrust")]
 extern "system" {
     fn WinVerifyTrust(
@@ -427,6 +450,16 @@ extern "system" {
         lpClass: *mut u16,
         lpcchClass: *mut u32,
         lpftLastWriteTime: *mut u64,
+    ) -> i32;
+    fn RegEnumValueW(
+        hKey: isize,
+        dwIndex: u32,
+        lpValueName: *mut u16,
+        lpcchValueName: *mut u32,
+        lpReserved: *const u32,
+        lpType: *mut u32,
+        lpData: *mut u8,
+        lpcbData: *mut u32,
     ) -> i32;
     fn RegCloseKey(hKey: isize) -> i32;
     fn StartTraceW(
@@ -2557,6 +2590,9 @@ fn assess_netsec_risk(
             3389 | 445 | 135 | 139 | 5985 | 5986 | 23 | 21 | 22 | 5900
         );
 
+    if is_external && is_known_threat_ip(remote_ip) {
+        return ("high", "알려진 악성 C2/봇넷 IP 탐지 (Feodo Tracker)");
+    }
     if is_lolbin && is_external {
         return ("high", "시스템 도구(LOLBin) 외부 접속");
     }
@@ -2644,6 +2680,7 @@ fn compute_file_sha256_cached(exe_path: &str) -> Result<String, String> {
 
 #[cfg(target_os = "windows")]
 fn collect_netsec_snapshot_json() -> String {
+    spawn_rdns_worker();
     struct NetSecRow {
         proto: &'static str,
         pid: u32,
@@ -2654,6 +2691,8 @@ fn collect_netsec_snapshot_json() -> String {
         local_port: u16,
         remote_ip: String,
         remote_port: u16,
+        rdns: String,
+        org: &'static str,
         state: &'static str,
         is_external: bool,
         risk: &'static str,
@@ -2802,6 +2841,13 @@ fn collect_netsec_snapshot_json() -> String {
                 } else {
                     2
                 };
+                let (rdns, org) = if is_external {
+                    let h = lookup_rdns_cached(remote_ip);
+                    let tag = infer_ip_service_tag(remote_ip, &h);
+                    (h, tag)
+                } else {
+                    (String::new(), "")
+                };
                 rows.push(NetSecRow {
                     proto: "TCP",
                     pid,
@@ -2816,6 +2862,8 @@ fn collect_netsec_snapshot_json() -> String {
                         remote_ip.to_string()
                     },
                     remote_port,
+                    rdns,
+                    org,
                     state,
                     is_external,
                     risk,
@@ -2899,6 +2947,8 @@ fn collect_netsec_snapshot_json() -> String {
                     local_port,
                     remote_ip: "*".to_string(),
                     remote_port: 0,
+                    rdns: String::new(),
+                    org: "",
                     state: "UDP",
                     is_external: false,
                     risk,
@@ -2941,7 +2991,7 @@ fn collect_netsec_snapshot_json() -> String {
             out.push(',');
         }
         out.push_str(&format!(
-            r#"{{"proto":"{}","pid":{},"name":"{}","exe_path":"{}","sig":"{}","local_ip":"{}","local_port":{},"remote_ip":"{}","remote_port":{},"state":"{}","is_external":{},"risk":"{}","reason":"{}"}}"#,
+            r#"{{"proto":"{}","pid":{},"name":"{}","exe_path":"{}","sig":"{}","local_ip":"{}","local_port":{},"remote_ip":"{}","remote_port":{},"rdns":"{}","org":"{}","state":"{}","is_external":{},"risk":"{}","reason":"{}"}}"#,
             r.proto,
             r.pid,
             json_escape(&r.name),
@@ -2951,6 +3001,8 @@ fn collect_netsec_snapshot_json() -> String {
             r.local_port,
             r.remote_ip,
             r.remote_port,
+            json_escape(&r.rdns),
+            json_escape(r.org),
             r.state,
             if r.is_external { "true" } else { "false" },
             r.risk,
@@ -3720,6 +3772,517 @@ fn spawn_netsec_watcher() {
 
 #[cfg(not(target_os = "windows"))]
 fn spawn_netsec_watcher() {}
+
+// ============================================================================
+// 3단계: 비동기 rDNS 호스트명 · 공개 악성 C2 IP 블랙리스트 · PC 보안 상태 점검
+// ============================================================================
+
+struct RdnsCacheState {
+    resolved: HashMap<String, (String, Instant)>,
+    pending: HashSet<String>,
+    queue: std::collections::VecDeque<std::net::Ipv4Addr>,
+}
+
+fn get_rdns_state() -> &'static Mutex<RdnsCacheState> {
+    static RDNS: OnceLock<Mutex<RdnsCacheState>> = OnceLock::new();
+    RDNS.get_or_init(|| {
+        Mutex::new(RdnsCacheState {
+            resolved: HashMap::new(),
+            pending: HashSet::new(),
+            queue: std::collections::VecDeque::new(),
+        })
+    })
+}
+
+#[cfg(target_os = "windows")]
+fn resolve_ipv4_ptr_native(ip: std::net::Ipv4Addr) -> String {
+    const AF_INET: u16 = 2;
+    const NI_NAMEREQD: i32 = 0x04;
+    let sa = SockAddrIn {
+        sin_family: AF_INET,
+        sin_port: 0,
+        sin_addr: ip.octets(),
+        sin_zero: [0u8; 8],
+    };
+    let mut host_buf = [0u8; 256];
+    let ret = unsafe {
+        getnameinfo(
+            &sa,
+            std::mem::size_of::<SockAddrIn>() as i32,
+            host_buf.as_mut_ptr(),
+            host_buf.len() as u32,
+            std::ptr::null_mut(),
+            0,
+            NI_NAMEREQD,
+        )
+    };
+    if ret != 0 {
+        return String::new();
+    }
+    let nul_pos = host_buf.iter().position(|&b| b == 0).unwrap_or(host_buf.len());
+    let host = String::from_utf8_lossy(&host_buf[..nul_pos]).trim().to_string();
+    if host == ip.to_string() {
+        String::new()
+    } else {
+        host
+    }
+}
+
+#[cfg(not(target_os = "windows"))]
+fn resolve_ipv4_ptr_native(_ip: std::net::Ipv4Addr) -> String {
+    String::new()
+}
+
+fn spawn_rdns_worker() {
+    static STARTED: OnceLock<()> = OnceLock::new();
+    STARTED.get_or_init(|| {
+        thread::spawn(|| loop {
+            let next_ip = if let Ok(mut g) = get_rdns_state().lock() {
+                g.queue.pop_front()
+            } else {
+                None
+            };
+            let Some(ip) = next_ip else {
+                thread::sleep(Duration::from_millis(250));
+                continue;
+            };
+            let ip_s = ip.to_string();
+            let host = resolve_ipv4_ptr_native(ip);
+            if let Ok(mut g) = get_rdns_state().lock() {
+                if g.resolved.len() > 1024 {
+                    g.resolved.retain(|_, (_, ts)| ts.elapsed() < Duration::from_secs(1800));
+                }
+                g.resolved.insert(ip_s.clone(), (host, Instant::now()));
+                g.pending.remove(&ip_s);
+            }
+        });
+    });
+}
+
+/// 캐시된 rDNS 호스트명 즉시 반환 (미캐시 IP는 비동기 큐에 등록해 UI 블로킹 0ms 유지)
+fn lookup_rdns_cached(ip: std::net::Ipv4Addr) -> String {
+    let ip_s = ip.to_string();
+    if let Ok(mut g) = get_rdns_state().lock() {
+        if let Some((host, ts)) = g.resolved.get(&ip_s) {
+            if ts.elapsed() < Duration::from_secs(1800) {
+                return host.clone();
+            }
+        }
+        if !g.pending.contains(&ip_s) && g.queue.len() < 128 {
+            g.pending.insert(ip_s);
+            g.queue.push_back(ip);
+        }
+    }
+    String::new()
+}
+
+/// rDNS 호스트명 및 공인 대역 기반 서비스·지역 태그 추론 (외부 GeoIP API 전송 없음)
+fn infer_ip_service_tag(ip: std::net::Ipv4Addr, host: &str) -> &'static str {
+    let h = host.to_ascii_lowercase();
+    let oct = ip.octets();
+    if h.contains("ap-northeast-2") || h.contains(".kr") || h.contains("seoul") {
+        if h.contains("amazonaws.com") {
+            return "AWS Seoul (KR)";
+        }
+        if h.contains("naver") || h.contains("ncloud") {
+            return "Naver (KR)";
+        }
+        if h.contains("kakao") {
+            return "Kakao (KR)";
+        }
+        return "Korea (KR)";
+    }
+    if h.contains("ap-northeast-1") || h.contains(".jp") || h.contains("tokyo") {
+        return "Japan (JP)";
+    }
+    if h.contains("1e100.net") || h.contains("google") || (oct[0] == 8 && oct[1] == 8) {
+        return "Google";
+    }
+    if h.contains("cloudflare") || (oct[0] == 1 && oct[1] == 1 && oct[2] == 1) || (oct[0] == 104 && (16..=31).contains(&oct[1])) || (oct[0] == 172 && (64..=71).contains(&oct[1])) {
+        return "Cloudflare";
+    }
+    if h.contains("amazonaws.com") || h.contains("cloudfront.net") {
+        return "AWS";
+    }
+    if h.contains("msn.com") || h.contains("microsoft.com") || h.contains("azure") || h.contains("trafficmanager") {
+        return "Microsoft";
+    }
+    if h.contains("akamai") || h.contains("akamaitechnologies") {
+        return "Akamai CDN";
+    }
+    if h.contains("fastly") {
+        return "Fastly CDN";
+    }
+    if h.contains("github") || (oct[0] == 140 && oct[1] == 82) {
+        return "GitHub";
+    }
+    if h.contains("steampowered") || h.contains("valve") || (oct[0] == 155 && oct[1] == 133) || (oct[0] == 162 && oct[1] == 254) {
+        return "Valve / Steam";
+    }
+    if h.contains("discord") {
+        return "Discord";
+    }
+    if h.contains("riot") {
+        return "Riot Games";
+    }
+    if h.contains("garena") || h.contains("grindinggear") {
+        return "Game Server";
+    }
+    ""
+}
+
+// --- 공개 악성 C2 / 봇넷 IP 블랙리스트 (Feodo Tracker 로컬 캐시 대조) ---
+
+struct ThreatIpDb {
+    ips: HashSet<std::net::Ipv4Addr>,
+    updated_ts: u64,
+    source: String,
+}
+
+fn threat_ip_db_path() -> std::path::PathBuf {
+    persistent_config_dir().join("coreflow_threat_ips.txt")
+}
+
+fn load_threat_ip_db_from_disk() -> ThreatIpDb {
+    let path = threat_ip_db_path();
+    let mut ips = HashSet::new();
+    let mut updated_ts = 0u64;
+    if let Ok(meta) = std::fs::metadata(&path) {
+        updated_ts = meta
+            .modified()
+            .ok()
+            .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
+            .map(|d| d.as_secs())
+            .unwrap_or(0);
+    }
+    if let Ok(text) = std::fs::read_to_string(&path) {
+        for line in text.lines() {
+            let trimmed = line.trim();
+            if trimmed.is_empty() || trimmed.starts_with('#') {
+                continue;
+            }
+            if let Ok(ip) = trimmed.parse::<std::net::Ipv4Addr>() {
+                if is_public_ipv4(ip) {
+                    ips.insert(ip);
+                }
+            }
+        }
+    }
+    ThreatIpDb {
+        ips,
+        updated_ts,
+        source: "abuse.ch Feodo Tracker".to_string(),
+    }
+}
+
+fn get_threat_ip_db() -> &'static Mutex<ThreatIpDb> {
+    static DB: OnceLock<Mutex<ThreatIpDb>> = OnceLock::new();
+    DB.get_or_init(|| Mutex::new(load_threat_ip_db_from_disk()))
+}
+
+fn is_known_threat_ip(ip: std::net::Ipv4Addr) -> bool {
+    if let Ok(g) = get_threat_ip_db().lock() {
+        g.ips.contains(&ip)
+    } else {
+        false
+    }
+}
+
+fn get_threat_db_meta() -> (usize, u64, String) {
+    if let Ok(g) = get_threat_ip_db().lock() {
+        (g.ips.len(), g.updated_ts, g.source.clone())
+    } else {
+        (0, 0, "abuse.ch Feodo Tracker".to_string())
+    }
+}
+
+/// 사용자 요청 시 공개 오픈소스 악성 C2 IP 피드(abuse.ch Feodo Tracker)를 로컬로 동기화
+fn sync_threat_ip_feed_action() -> Result<(usize, u64), String> {
+    let url = "https://feodotracker.abuse.ch/downloads/ipblocklist_recommended.txt";
+    let raw = https_get_bytes(url, None, 12_000, 2 * 1024 * 1024)
+        .map_err(|e| format!("위협 IP 피드 다운로드 실패: {}", e))?;
+    let text = String::from_utf8_lossy(&raw);
+    let mut parsed_ips = HashSet::new();
+    let mut clean_buf = String::with_capacity(text.len());
+    clean_buf.push_str("# Source: abuse.ch Feodo Tracker Recommended C2 IP Blocklist\n");
+    for line in text.lines() {
+        let trimmed = line.trim();
+        if trimmed.is_empty() || trimmed.starts_with('#') {
+            continue;
+        }
+        if let Ok(ip) = trimmed.parse::<std::net::Ipv4Addr>() {
+            if is_public_ipv4(ip) && parsed_ips.insert(ip) {
+                clean_buf.push_str(&ip.to_string());
+                clean_buf.push('\n');
+            }
+        }
+    }
+    let count = parsed_ips.len();
+    let ts = now_secs();
+    let _ = std::fs::write(threat_ip_db_path(), clean_buf);
+    if let Ok(mut g) = get_threat_ip_db().lock() {
+        g.ips = parsed_ips;
+        g.updated_ts = ts;
+    }
+    push_netsec_event(
+        "threat_sync",
+        "info",
+        "악성 C2 IP 위협 DB 동기화 완료",
+        &format!("abuse.ch Feodo Tracker 공개 목록 {}개 IP 갱신 완료", count),
+        "ThreatDB",
+        0,
+        &format!("{} IPs", count),
+        "",
+        false,
+    );
+    Ok((count, ts))
+}
+
+// --- PC 기본 보안 상태 점검 (hosts 변조 · Windows 방화벽 · Defender · 미서명 시작 프로그램) ---
+
+fn extract_exe_from_cmdline(raw: &str) -> String {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return String::new();
+    }
+    let candidate = if let Some(rest) = trimmed.strip_prefix('"') {
+        rest.split('"').next().unwrap_or("")
+    } else if let Some(idx) = trimmed.to_ascii_lowercase().find(".exe") {
+        &trimmed[..idx + 4]
+    } else {
+        trimmed.split_whitespace().next().unwrap_or("")
+    };
+    let expanded = if candidate.contains('%') {
+        let mut s = candidate.to_string();
+        for (var, val) in [
+            ("%SystemRoot%", std::env::var("SystemRoot").unwrap_or_else(|_| r"C:\Windows".to_string())),
+            ("%windir%", std::env::var("SystemRoot").unwrap_or_else(|_| r"C:\Windows".to_string())),
+            ("%LOCALAPPDATA%", std::env::var("LOCALAPPDATA").unwrap_or_default()),
+            ("%APPDATA%", std::env::var("APPDATA").unwrap_or_default()),
+            ("%ProgramFiles%", std::env::var("ProgramFiles").unwrap_or_else(|_| r"C:\Program Files".to_string())),
+            ("%ProgramFiles(x86)%", std::env::var("ProgramFiles(x86)").unwrap_or_else(|_| r"C:\Program Files (x86)".to_string())),
+        ] {
+            if !val.is_empty() {
+                if let Some(pos) = s.to_ascii_lowercase().find(&var.to_ascii_lowercase()) {
+                    s.replace_range(pos..pos + var.len(), &val);
+                }
+            }
+        }
+        s
+    } else {
+        candidate.to_string()
+    };
+    expanded.trim().to_string()
+}
+
+#[cfg(target_os = "windows")]
+fn enumerate_run_key_entries(root: isize, scope_label: &'static str) -> Vec<(String, String, String, &'static str)> {
+    const KEY_READ: u32 = 0x20019;
+    const REG_SZ: u32 = 1;
+    const REG_EXPAND_SZ: u32 = 2;
+
+    let subkey = to_wide(r"Software\Microsoft\Windows\CurrentVersion\Run");
+    let mut hkey: isize = 0;
+    if unsafe { RegOpenKeyExW(root, subkey.as_ptr(), 0, KEY_READ, &mut hkey) } != 0 || hkey == 0 {
+        return Vec::new();
+    }
+
+    let mut out = Vec::new();
+    for idx in 0..128u32 {
+        let mut name_buf = [0u16; 256];
+        let mut name_len: u32 = name_buf.len() as u32;
+        let mut val_type: u32 = 0;
+        let mut data_buf = [0u8; 1024];
+        let mut data_len: u32 = data_buf.len() as u32;
+
+        let ret = unsafe {
+            RegEnumValueW(
+                hkey,
+                idx,
+                name_buf.as_mut_ptr(),
+                &mut name_len,
+                std::ptr::null(),
+                &mut val_type,
+                data_buf.as_mut_ptr(),
+                &mut data_len,
+            )
+        };
+        if ret != 0 {
+            break;
+        }
+        if val_type != REG_SZ && val_type != REG_EXPAND_SZ {
+            continue;
+        }
+        let entry_name = String::from_utf16_lossy(&name_buf[..name_len as usize]).trim().to_string();
+        let u16_len = (data_len as usize) / 2;
+        let mut wide_vals = Vec::with_capacity(u16_len);
+        for i in 0..u16_len {
+            let w = u16::from_le_bytes([data_buf[i * 2], data_buf[i * 2 + 1]]);
+            if w == 0 {
+                break;
+            }
+            wide_vals.push(w);
+        }
+        let cmdline = String::from_utf16_lossy(&wide_vals);
+        let exe_path = extract_exe_from_cmdline(&cmdline);
+        let sig = if exe_path.is_empty() || !std::path::Path::new(&exe_path).is_file() {
+            "unknown"
+        } else {
+            verify_executable_signature(&exe_path)
+        };
+        out.push((scope_label.to_string(), entry_name, exe_path, sig));
+    }
+    unsafe {
+        let _ = RegCloseKey(hkey);
+    }
+    out
+}
+
+#[cfg(target_os = "windows")]
+fn collect_security_posture_json() -> String {
+    // 1. Windows 방화벽 (공용 / 개인 / 도메인) 레지스트리 직접 확인 (PowerShell 미사용)
+    let fw_private = reg_read_dword(
+        HKEY_LOCAL_MACHINE,
+        r"SYSTEM\CurrentControlSet\Services\SharedAccess\Parameters\FirewallPolicy\StandardProfile",
+        "EnableFirewall",
+    )
+    .map(|v| v != 0)
+    .unwrap_or(true);
+    let fw_public = reg_read_dword(
+        HKEY_LOCAL_MACHINE,
+        r"SYSTEM\CurrentControlSet\Services\SharedAccess\Parameters\FirewallPolicy\PublicProfile",
+        "EnableFirewall",
+    )
+    .map(|v| v != 0)
+    .unwrap_or(true);
+    let fw_domain = reg_read_dword(
+        HKEY_LOCAL_MACHINE,
+        r"SYSTEM\CurrentControlSet\Services\SharedAccess\Parameters\FirewallPolicy\DomainProfile",
+        "EnableFirewall",
+    )
+    .map(|v| v != 0)
+    .unwrap_or(true);
+
+    // 2. Windows Defender 실시간 보호 상태 확인
+    let rtp_disabled = reg_read_dword(
+        HKEY_LOCAL_MACHINE,
+        r"SOFTWARE\Microsoft\Windows Defender\Real-Time Protection",
+        "DisableRealtimeMonitoring",
+    )
+    .unwrap_or(0)
+        != 0
+        || reg_read_dword(
+            HKEY_LOCAL_MACHINE,
+            r"SOFTWARE\Policies\Microsoft\Windows Defender\Real-Time Protection",
+            "DisableRealtimeMonitoring",
+        )
+        .unwrap_or(0)
+            != 0;
+    let windefend_start = reg_read_dword(
+        HKEY_LOCAL_MACHINE,
+        r"SYSTEM\CurrentControlSet\Services\WinDefend",
+        "Start",
+    )
+    .unwrap_or(2);
+    let defender_enabled = !rtp_disabled && windefend_start != 4;
+
+    // 3. hosts 파일 변조 감시
+    let hosts_path = r"C:\Windows\System32\drivers\etc\hosts";
+    let mut hosts_custom_count = 0usize;
+    let mut hosts_suspicious: Vec<String> = Vec::new();
+    let sensitive_domains = [
+        "google.", "naver.", "kakao.", "daum.", "microsoft.", "windowsupdate.",
+        "virustotal.", "github.", "steam", "kbstar.", "shinhan.", "wooribank.",
+        "hanabank.", "nhbank.", "ibk.", "toss.", "upbit.", "bithumb.", "binance.",
+    ];
+    if let Ok(text) = std::fs::read_to_string(hosts_path) {
+        for raw_line in text.lines() {
+            let clean = raw_line.split('#').next().unwrap_or("").trim();
+            if clean.is_empty() {
+                continue;
+            }
+            let mut parts = clean.split_whitespace();
+            let Some(ip_part) = parts.next() else {
+                continue;
+            };
+            let domains: Vec<&str> = parts.collect();
+            if domains.is_empty() {
+                continue;
+            }
+            let is_localhost_default = (ip_part == "127.0.0.1" || ip_part == "::1")
+                && domains.iter().all(|d| d.eq_ignore_ascii_case("localhost"));
+            if is_localhost_default {
+                continue;
+            }
+            hosts_custom_count += 1;
+            let is_loopback_or_zero = ip_part == "127.0.0.1" || ip_part == "0.0.0.0" || ip_part == "::1";
+            let hits_sensitive = domains.iter().any(|d| {
+                let dl = d.to_ascii_lowercase();
+                sensitive_domains.iter().any(|s| dl.contains(s))
+            });
+            if !is_loopback_or_zero || hits_sensitive {
+                if hosts_suspicious.len() < 12 {
+                    hosts_suspicious.push(format!("{} -> {}", ip_part, domains.join(", ")));
+                }
+            }
+        }
+    }
+
+    // 4. 부팅 시 자동 실행(Startup) 프로그램 디지털 서명 점검
+    let mut startups = enumerate_run_key_entries(HKEY_CURRENT_USER, "HKCU");
+    startups.extend(enumerate_run_key_entries(HKEY_LOCAL_MACHINE, "HKLM"));
+    let startup_total = startups.len();
+    let startup_unsigned: Vec<_> = startups
+        .into_iter()
+        .filter(|(_, _, _, sig)| *sig == "unsigned" || *sig == "invalid")
+        .collect();
+
+    let (threat_count, threat_updated_ts, threat_source) = get_threat_db_meta();
+
+    let mut susp_hosts_json = String::new();
+    for (i, s) in hosts_suspicious.iter().enumerate() {
+        if i > 0 {
+            susp_hosts_json.push(',');
+        }
+        susp_hosts_json.push_str(&format!("\"{}\"", json_escape(s)));
+    }
+
+    let mut unsig_startup_json = String::new();
+    for (i, (scope, name, path, sig)) in startup_unsigned.iter().enumerate() {
+        if i > 0 {
+            unsig_startup_json.push(',');
+        }
+        unsig_startup_json.push_str(&format!(
+            r#"{{"scope":"{}","name":"{}","path":"{}","sig":"{}"}}"#,
+            json_escape(scope),
+            json_escape(name),
+            json_escape(path),
+            sig
+        ));
+    }
+
+    format!(
+        r#"{{"ok":true,"firewall":{{"private":{},"public":{},"domain":{}}},"defender_realtime":{},"hosts":{{"custom_count":{},"suspicious_count":{},"suspicious":[{}]}},"startup":{{"total":{},"unsigned_count":{},"unsigned":[{}]}},"threat_db":{{"count":{},"updated_ts":{},"source":"{}"}}}}"#,
+        fw_private,
+        fw_public,
+        fw_domain,
+        defender_enabled,
+        hosts_custom_count,
+        hosts_suspicious.len(),
+        susp_hosts_json,
+        startup_total,
+        startup_unsigned.len(),
+        unsig_startup_json,
+        threat_count,
+        threat_updated_ts,
+        json_escape(&threat_source)
+    )
+}
+
+#[cfg(not(target_os = "windows"))]
+fn collect_security_posture_json() -> String {
+    r#"{"ok":true,"firewall":{"private":true,"public":true,"domain":true},"defender_realtime":true,"hosts":{"custom_count":0,"suspicious_count":0,"suspicious":[]},"startup":{"total":0,"unsigned_count":0,"unsigned":[]},"threat_db":{"count":0,"updated_ts":0,"source":"abuse.ch Feodo Tracker"}}"#.to_string()
+}
 
 #[cfg(target_os = "windows")]
 /// Windows ICMP API를 활용한 순수 왕복 지연시간(RTT) 측정
@@ -7581,6 +8144,28 @@ fn handle_client(
             "HTTP/1.1 200 OK\r\nContent-Type: application/json; charset=utf-8\r\nX-Content-Type-Options: nosniff\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
             json.len(),
             json
+        );
+        let _ = stream.write_all(resp.as_bytes());
+    } else if first_line.starts_with("GET /api/netsec_posture") {
+        let resp_json = collect_security_posture_json();
+        let resp = format!(
+            "HTTP/1.1 200 OK\r\nContent-Type: application/json; charset=utf-8\r\nX-Content-Type-Options: nosniff\r\nCache-Control: no-store\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+            resp_json.len(),
+            resp_json
+        );
+        let _ = stream.write_all(resp.as_bytes());
+    } else if first_line.starts_with("POST /api/netsec_sync_threats") {
+        let resp_json = match sync_threat_ip_feed_action() {
+            Ok((count, updated_ts)) => format!(
+                r#"{{"ok":true,"count":{},"updated_ts":{}}}"#,
+                count, updated_ts
+            ),
+            Err(e) => format!(r#"{{"ok":false,"error":"{}"}}"#, json_escape(&e)),
+        };
+        let resp = format!(
+            "HTTP/1.1 200 OK\r\nContent-Type: application/json; charset=utf-8\r\nX-Content-Type-Options: nosniff\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+            resp_json.len(),
+            resp_json
         );
         let _ = stream.write_all(resp.as_bytes());
     } else if first_line.starts_with("GET /api/netsec_events") {
@@ -11796,6 +12381,10 @@ const INDEX_HTML: &str = r#"<!DOCTYPE html>
               <span>연결 이력 · 방화벽</span>
               <span class="ns-pill ns-pill-muted" id="nd-subtab-ev-badge">0</span>
             </button>
+            <button class="nd-subtab-btn" id="nd-subtab-posture" onclick="switchNetDiskSubTab('posture')">
+              <span>PC 보안 진단 · 위협 DB</span>
+              <span class="ns-pill ns-pill-muted" id="nd-subtab-pos-badge">점검</span>
+            </button>
             <button class="nd-subtab-btn" id="nd-subtab-disk" onclick="switchNetDiskSubTab('disk')">
               <span>로컬 드라이브 · 디스크 I/O</span>
             </button>
@@ -11904,7 +12493,88 @@ const INDEX_HTML: &str = r#"<!DOCTYPE html>
           </div>
         </div>
 
-        <!-- 하단 뷰 C: 좌측 로컬 드라이브 용량 보드 / 우측 디스크 I/O 상위 프로세스 & 네트워크 인터페이스 -->
+        <!-- 하단 뷰 C: 3단계 PC 보안 상태 점검 (방화벽 · Defender · hosts 변조 · 미서명 시작 프로그램 · C2 위협 DB) -->
+        <div class="hidden" id="nd-panel-posture" style="display:flex; flex-direction:column; gap:14px; flex:1 1 0; min-height:0;">
+          <div class="grid-4" style="flex-shrink:0;">
+            <div class="card">
+              <div class="card-header">
+                <div class="card-title">Windows 방화벽</div>
+                <span class="ns-pill ns-pill-muted" id="pos-fw-badge">점검 중</span>
+              </div>
+              <div style="font-size:13px; font-weight:700; color:var(--text-normal);" id="pos-fw-summary">-</div>
+              <div style="font-size:11px; color:var(--text-muted);" id="pos-fw-detail">공용 · 개인 · 도메인 프로필 확인</div>
+            </div>
+
+            <div class="card">
+              <div class="card-header">
+                <div class="card-title">Windows Defender</div>
+                <span class="ns-pill ns-pill-muted" id="pos-def-badge">점검 중</span>
+              </div>
+              <div style="font-size:13px; font-weight:700; color:var(--text-normal);" id="pos-def-summary">-</div>
+              <div style="font-size:11px; color:var(--text-muted);">실시간 악성코드 보호 엔진 상태</div>
+            </div>
+
+            <div class="card">
+              <div class="card-header">
+                <div class="card-title">hosts 파일 변조 감시</div>
+                <span class="ns-pill ns-pill-muted" id="pos-hosts-badge">점검 중</span>
+              </div>
+              <div style="font-size:13px; font-weight:700; color:var(--text-normal);" id="pos-hosts-summary">-</div>
+              <div style="font-size:11px; color:var(--text-muted);" id="pos-hosts-detail">파밍·금융/포털 리다이렉트 변조 확인</div>
+            </div>
+
+            <div class="card">
+              <div class="card-header">
+                <div class="card-title">악성 C2 IP 위협 DB</div>
+                <span class="ns-pill ns-pill-muted" id="pos-threat-badge">미동기화</span>
+              </div>
+              <div style="display:flex; align-items:center; justify-content:space-between; gap:8px;">
+                <div style="font-size:13px; font-weight:700; color:var(--text-normal);" id="pos-threat-summary">0개 IP 로드됨</div>
+                <button class="btn" id="btn-sync-threats" onclick="syncThreatFeedAction()" style="padding:4px 10px; font-size:11px;">위협 DB 동기화</button>
+              </div>
+              <div style="font-size:11px; color:var(--text-muted);" id="pos-threat-detail">abuse.ch Feodo Tracker (로컬 대조)</div>
+            </div>
+          </div>
+
+          <div class="grid-main" style="grid-template-columns: minmax(0, 1.3fr) minmax(0, 0.9fr); flex:1 1 0; min-height:0;">
+            <div class="card" style="min-height:0; height:100%;">
+              <div class="card-header">
+                <div class="card-title">부팅 자동 실행(Startup) 미서명 항목 점검</div>
+                <div style="display:flex; align-items:center; gap:8px;">
+                  <span class="badge" id="pos-startup-badge">스캔 중...</span>
+                  <button class="btn secondary" onclick="fetchSecurityPostureNow(true)" style="padding:4px 10px; font-size:11px;">보안 상태 재점검</button>
+                </div>
+              </div>
+              <div class="table-wrap" style="flex:1 1 0; min-height:0;">
+                <table>
+                  <thead>
+                    <tr>
+                      <th style="cursor:default; width:64px;">범위</th>
+                      <th style="cursor:default; width:150px;">항목 이름</th>
+                      <th style="cursor:default; width:82px;">서명</th>
+                      <th style="cursor:default;">실행 경로</th>
+                    </tr>
+                  </thead>
+                  <tbody id="pos-startup-tbody">
+                    <tr><td colspan="4" style="text-align:center; padding:24px; color:var(--text-muted);">시작 프로그램 서명 상태를 점검 중...</td></tr>
+                  </tbody>
+                </table>
+              </div>
+            </div>
+
+            <div class="card" style="min-height:0; height:100%;">
+              <div class="card-header">
+                <div class="card-title">hosts 파일 의심 리다이렉트 내역</div>
+                <span class="badge" id="pos-hosts-list-badge">정상</span>
+              </div>
+              <div id="pos-hosts-list" style="display:flex; flex-direction:column; gap:6px; overflow-y:auto; flex:1 1 0; min-height:0; font-size:12px; color:var(--text-secondary);">
+                <div style="text-align:center; padding:24px; color:var(--text-muted);">hosts 파일 점검 중...</div>
+              </div>
+            </div>
+          </div>
+        </div>
+
+        <!-- 하단 뷰 D: 좌측 로컬 드라이브 용량 보드 / 우측 디스크 I/O 상위 프로세스 & 네트워크 인터페이스 -->
         <div class="grid-main hidden" id="nd-panel-disk" style="grid-template-columns: minmax(0, 1.05fr) minmax(0, 1.2fr);">
           <!-- 좌측: 드라이브별 용량 및 상태 -->
           <div class="card" style="min-height: 0; height: 100%;">
@@ -14013,18 +14683,25 @@ const INDEX_HTML: &str = r#"<!DOCTYPE html>
   let lastSeenNetSecAlertSeq = -1;
 
   function switchNetDiskSubTab(sub) {
-    activeNetDiskSubTab = (sub === 'disk' || sub === 'events') ? sub : 'security';
+    activeNetDiskSubTab = (sub === 'disk' || sub === 'events' || sub === 'posture') ? sub : 'security';
     const btnSec = document.getElementById('nd-subtab-security');
     const btnEv = document.getElementById('nd-subtab-events');
+    const btnPos = document.getElementById('nd-subtab-posture');
     const btnDisk = document.getElementById('nd-subtab-disk');
     const panelSec = document.getElementById('nd-panel-security');
     const panelEv = document.getElementById('nd-panel-events');
+    const panelPos = document.getElementById('nd-panel-posture');
     const panelDisk = document.getElementById('nd-panel-disk');
     if (btnSec) btnSec.classList.toggle('active', activeNetDiskSubTab === 'security');
     if (btnEv) btnEv.classList.toggle('active', activeNetDiskSubTab === 'events');
+    if (btnPos) btnPos.classList.toggle('active', activeNetDiskSubTab === 'posture');
     if (btnDisk) btnDisk.classList.toggle('active', activeNetDiskSubTab === 'disk');
     if (panelSec) panelSec.classList.toggle('hidden', activeNetDiskSubTab !== 'security');
     if (panelEv) panelEv.classList.toggle('hidden', activeNetDiskSubTab !== 'events');
+    if (panelPos) {
+      panelPos.classList.toggle('hidden', activeNetDiskSubTab !== 'posture');
+      panelPos.style.display = activeNetDiskSubTab === 'posture' ? 'flex' : 'none';
+    }
     if (panelDisk) panelDisk.classList.toggle('hidden', activeNetDiskSubTab !== 'disk');
     if (activeNetDiskSubTab === 'security') {
       fetchNetSecNow(false);
@@ -14032,6 +14709,8 @@ const INDEX_HTML: &str = r#"<!DOCTYPE html>
       fetchNetSecEventsNow(false);
       apiFetch('/api/netsec_ack', { method: 'POST' }).catch(() => {});
       updateNetSecUnreadBadges(0);
+    } else if (activeNetDiskSubTab === 'posture') {
+      fetchSecurityPostureNow(false);
     }
   }
 
@@ -14056,6 +14735,7 @@ const INDEX_HTML: &str = r#"<!DOCTYPE html>
   function startNetSecPolling() {
     fetchNetSecNow(false);
     fetchNetSecEventsNow(false);
+    fetchSecurityPostureNow(false);
     if (!netSecPollTimer) {
       netSecPollTimer = setInterval(() => {
         if (activeMainTab === 'netdisk') {
@@ -14147,7 +14827,7 @@ const INDEX_HTML: &str = r#"<!DOCTYPE html>
       if (activeNetSecFilter === 'listen' && c.state !== 'LISTEN' && c.proto !== 'UDP') return false;
       if (activeNetSecFilter === 'unsigned' && c.sig !== 'unsigned' && c.sig !== 'invalid') return false;
       if (query) {
-        const hay = `${c.name} ${c.pid} ${c.exe_path} ${c.local_ip}:${c.local_port} ${c.remote_ip}:${c.remote_port} ${c.state} ${c.reason}`.toLowerCase();
+        const hay = `${c.name} ${c.pid} ${c.exe_path} ${c.local_ip}:${c.local_port} ${c.remote_ip}:${c.remote_port} ${c.rdns || ''} ${c.org || ''} ${c.state} ${c.reason}`.toLowerCase();
         if (!hay.includes(query)) return false;
       }
       return true;
@@ -14176,6 +14856,8 @@ const INDEX_HTML: &str = r#"<!DOCTYPE html>
       const localAddr = `${c.local_ip}:${c.local_port}`;
       const remoteAddr = c.remote_ip === '*' ? '*:*' : `${c.remote_ip}:${c.remote_port}`;
       const remoteStyle = c.is_external ? 'color: var(--text-normal); font-weight: 700;' : 'color: var(--text-muted);';
+      const orgBadge = c.org ? `<span class="ns-pill ns-pill-muted" style="margin-left:5px; padding:1px 6px; font-size:10px;">${escapeHtml(c.org)}</span>` : '';
+      const rdnsSub = c.rdns ? `<span class="ns-path-sub" style="max-width:190px;" title="${escapeHtml(c.rdns)}">${escapeHtml(c.rdns)}</span>` : '';
 
       const canKill = c.pid > 4 && c.pid !== selfPid;
       const hasPath = !!c.exe_path;
@@ -14212,7 +14894,7 @@ const INDEX_HTML: &str = r#"<!DOCTYPE html>
             <span style="color: var(--text-muted); margin-left: 4px;">${escapeHtml(c.state)}</span>
           </td>
           <td style="font-variant-numeric: tabular-nums; font-size: 12px; color: var(--text-secondary);">${escapeHtml(localAddr)}</td>
-          <td style="font-variant-numeric: tabular-nums; font-size: 12px; ${remoteStyle}">${escapeHtml(remoteAddr)}</td>
+          <td style="font-variant-numeric: tabular-nums; font-size: 12px; ${remoteStyle}"><div>${escapeHtml(remoteAddr)}${orgBadge}</div>${rdnsSub}</td>
           <td><div class="ns-act-group">${acts.join('')}</div></td>
         </tr>
       `;
@@ -14527,6 +15209,141 @@ const INDEX_HTML: &str = r#"<!DOCTYPE html>
       fetchNetSecEventsNow(false);
     } catch (e) {
       showToast('이력 비우기에 실패했습니다.');
+    }
+  }
+
+  async function fetchSecurityPostureNow(manualToast) {
+    try {
+      const res = await apiFetch('/api/netsec_posture');
+      if (!res.ok) return;
+      const d = await res.json();
+      if (!d || !d.ok) return;
+
+      const fw = d.firewall || {};
+      const fwAllOn = fw.private !== false && fw.public !== false;
+      const fwBadge = document.getElementById('pos-fw-badge');
+      const fwSum = document.getElementById('pos-fw-summary');
+      const fwDet = document.getElementById('pos-fw-detail');
+      if (fwBadge) {
+        fwBadge.textContent = fwAllOn ? '활성' : '일부 꺼짐';
+        fwBadge.className = fwAllOn ? 'ns-pill ns-pill-safe' : 'ns-pill ns-pill-high';
+      }
+      if (fwSum) fwSum.textContent = fwAllOn ? '방화벽 정상 보호 중' : '방화벽 꺼짐 주의!';
+      if (fwDet) fwDet.textContent = `개인 ${fw.private ? 'ON' : 'OFF'} · 공용 ${fw.public ? 'ON' : 'OFF'} · 도메인 ${fw.domain ? 'ON' : 'OFF'}`;
+
+      const defOn = d.defender_realtime !== false;
+      const defBadge = document.getElementById('pos-def-badge');
+      const defSum = document.getElementById('pos-def-summary');
+      if (defBadge) {
+        defBadge.textContent = defOn ? '보호 중' : '비활성';
+        defBadge.className = defOn ? 'ns-pill ns-pill-safe' : 'ns-pill ns-pill-warn';
+      }
+      if (defSum) defSum.textContent = defOn ? '실시간 보호 켜짐' : '실시간 보호 꺼짐 (또는 타사 백신)';
+
+      const hosts = d.hosts || {};
+      const suspHosts = hosts.suspicious || [];
+      const hostsBadge = document.getElementById('pos-hosts-badge');
+      const hostsSum = document.getElementById('pos-hosts-summary');
+      const hostsDet = document.getElementById('pos-hosts-detail');
+      const hostsListBadge = document.getElementById('pos-hosts-list-badge');
+      const hostsList = document.getElementById('pos-hosts-list');
+      if (hostsBadge) {
+        hostsBadge.textContent = suspHosts.length > 0 ? `의심 ${suspHosts.length}` : '정상';
+        hostsBadge.className = suspHosts.length > 0 ? 'ns-pill ns-pill-high' : 'ns-pill ns-pill-safe';
+      }
+      if (hostsSum) hostsSum.textContent = suspHosts.length > 0 ? `의심 리다이렉트 ${suspHosts.length}건` : '변조 징후 없음';
+      if (hostsDet) hostsDet.textContent = `사용자 정의 항목 총 ${fmtNum(hosts.custom_count || 0)}건`;
+      if (hostsListBadge) hostsListBadge.textContent = suspHosts.length > 0 ? `${suspHosts.length}건 확인 필요` : '정상';
+      if (hostsList) {
+        if (suspHosts.length === 0) {
+          hostsList.innerHTML = `<div style="text-align:center; padding:24px; color:var(--green); font-weight:600;">hosts 파일에 의심스러운 외부 리다이렉트나 금융/포털 변조 항목이 없습니다.</div>`;
+        } else {
+          hostsList.innerHTML = suspHosts.map(item => `
+            <div style="padding:8px 10px; border-radius:7px; background:rgba(242,63,66,0.09); border:1px solid rgba(242,63,66,0.3); font-family:monospace; font-size:11px; color:var(--text-normal); word-break:break-all;">
+              ${escapeHtml(item)}
+            </div>
+          `).join('');
+        }
+      }
+
+      const th = d.threat_db || {};
+      const thCnt = Number(th.count || 0);
+      const thBadge = document.getElementById('pos-threat-badge');
+      const thSum = document.getElementById('pos-threat-summary');
+      const thDet = document.getElementById('pos-threat-detail');
+      if (thBadge) {
+        thBadge.textContent = thCnt > 0 ? '활성' : '미동기화';
+        thBadge.className = thCnt > 0 ? 'ns-pill ns-pill-safe' : 'ns-pill ns-pill-muted';
+      }
+      if (thSum) thSum.textContent = `${fmtNum(thCnt)}개 악성 IP`;
+      if (thDet) thDet.textContent = th.updated_ts ? `최근 갱신: ${formatShortTs(th.updated_ts)}` : '버튼을 눌러 Feodo C2 DB 동기화';
+
+      const st = d.startup || {};
+      const unsigList = st.unsigned || [];
+      const stBadge = document.getElementById('pos-startup-badge');
+      const stTbody = document.getElementById('pos-startup-tbody');
+      if (stBadge) stBadge.textContent = `전체 ${fmtNum(st.total || 0)}개 중 미서명 ${fmtNum(unsigList.length)}개`;
+      if (stTbody) {
+        if (unsigList.length === 0) {
+          stTbody.innerHTML = `<tr><td colspan="4" style="text-align:center; padding:24px; color:var(--green); font-weight:600;">부팅 자동 실행(Run) 레지스트리에 미서명 실행 파일이 없습니다.</td></tr>`;
+        } else {
+          stTbody.innerHTML = unsigList.map(item => `
+            <tr class="${item.sig === 'invalid' ? 'ns-row-high' : 'ns-row-warn'}">
+              <td><span class="ns-pill ns-pill-muted">${escapeHtml(item.scope)}</span></td>
+              <td style="font-weight:700; font-size:12px;">${escapeHtml(item.name)}</td>
+              <td>${item.sig === 'invalid' ? '<span class="ns-pill ns-pill-high">서명오류</span>' : '<span class="ns-pill ns-pill-warn">미서명</span>'}</td>
+              <td style="font-size:11px; color:var(--text-secondary); word-break:break-all;">${escapeHtml(item.path)}</td>
+            </tr>
+          `).join('');
+        }
+      }
+
+      const posTabBadge = document.getElementById('nd-subtab-pos-badge');
+      if (posTabBadge) {
+        const issues = (!fwAllOn ? 1 : 0) + (suspHosts.length > 0 ? 1 : 0) + (unsigList.length > 0 ? 1 : 0);
+        if (!fwAllOn || suspHosts.length > 0) {
+          posTabBadge.textContent = `주의 ${issues}`;
+          posTabBadge.className = 'ns-pill ns-pill-high';
+        } else if (!defOn || unsigList.length > 0) {
+          posTabBadge.textContent = `확인 ${issues || 1}`;
+          posTabBadge.className = 'ns-pill ns-pill-warn';
+        } else {
+          posTabBadge.textContent = '양호';
+          posTabBadge.className = 'ns-pill ns-pill-safe';
+        }
+      }
+
+      if (manualToast) {
+        showToast('PC 보안 상태 진단을 완료했습니다.');
+      }
+    } catch (e) {
+      // 일시적 통신 실패 무시
+    }
+  }
+
+  async function syncThreatFeedAction() {
+    const btn = document.getElementById('btn-sync-threats');
+    if (btn) {
+      btn.disabled = true;
+      btn.textContent = '동기화 중...';
+    }
+    try {
+      const res = await apiFetch('/api/netsec_sync_threats', { method: 'POST' });
+      const data = await res.json();
+      if (data && data.ok) {
+        showToast(`Feodo Tracker 악성 C2 IP ${fmtNum(data.count)}개 동기화 완료!`);
+        fetchSecurityPostureNow(false);
+        fetchNetSecNow(false);
+      } else {
+        showToast(data?.error || '위협 DB 동기화에 실패했습니다.');
+      }
+    } catch (e) {
+      showToast('위협 DB 동기화 요청에 실패했습니다.');
+    } finally {
+      if (btn) {
+        btn.disabled = false;
+        btn.textContent = '위협 DB 동기화';
+      }
     }
   }
 
