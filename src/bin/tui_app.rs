@@ -10775,11 +10775,18 @@ const INDEX_HTML: &str = r#"<!DOCTYPE html>
   .nd-subtab-group {
     display: inline-flex;
     align-items: center;
-    gap: 6px;
-    background: var(--bg-secondary);
-    border: 1px solid var(--border);
-    border-radius: 10px;
+    gap: 5px;
+    background: #0d0e11;
+    border: 1px solid rgba(255, 255, 255, 0.14);
+    border-radius: 11px;
     padding: 4px;
+    box-shadow: inset 0 1px 3px rgba(0, 0, 0, 0.45);
+  }
+
+  body.theme-light .nd-subtab-group {
+    background: #f1f3f6;
+    border: 1px solid rgba(0, 0, 0, 0.1);
+    box-shadow: inset 0 1px 2px rgba(0, 0, 0, 0.05);
   }
 
   .nd-subtab-btn {
@@ -10788,24 +10795,38 @@ const INDEX_HTML: &str = r#"<!DOCTYPE html>
     gap: 7px;
     padding: 6px 13px;
     border-radius: 7px;
-    border: none;
+    border: 1px solid transparent;
     background: transparent;
-    color: var(--text-secondary);
+    color: var(--text-muted);
     font-size: 13px;
     font-weight: 600;
     cursor: pointer;
-    transition: background 0.14s ease, color 0.14s ease;
+    transition: background 0.14s ease, color 0.14s ease, border-color 0.14s ease, box-shadow 0.14s ease;
   }
 
   .nd-subtab-btn:hover {
     color: var(--text-normal);
-    background: var(--bg-hover);
+    background: rgba(255, 255, 255, 0.06);
+  }
+
+  body.theme-light .nd-subtab-btn:hover {
+    background: rgba(0, 0, 0, 0.04);
   }
 
   .nd-subtab-btn.active {
-    background: var(--bg-card);
+    background: #272a32;
+    color: #ffffff;
+    border: 1px solid rgba(255, 255, 255, 0.2);
+    border-bottom: 2px solid var(--brand);
+    box-shadow: 0 2px 8px rgba(0, 0, 0, 0.45), inset 0 1px 0 rgba(255, 255, 255, 0.1);
+  }
+
+  body.theme-light .nd-subtab-btn.active {
+    background: #ffffff;
     color: var(--text-normal);
-    box-shadow: 0 1px 3px rgba(0, 0, 0, 0.22);
+    border: 1px solid rgba(0, 0, 0, 0.08);
+    border-bottom: 2px solid var(--brand);
+    box-shadow: 0 1px 4px rgba(0, 0, 0, 0.1);
   }
 
   .ns-pill {
