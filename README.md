@@ -193,6 +193,10 @@ coreFlow/
 
 ---
 
-## 📝 라이선스 (License)
+## 📝 라이선스 · 코드 서명 · 개인정보처리방침
 
-이 프로젝트는 [MIT 라이선스](LICENSE) 하에 자유롭게 사용할 수 있습니다.
+- **라이선스**: 이 프로젝트는 [MIT 라이선스](LICENSE) 하에 자유롭게 사용할 수 있습니다.
+- **코드 서명 정책 (Code Signing Policy)**: [CODE_SIGNING_POLICY.md](CODE_SIGNING_POLICY.md)
+  - Free code signing provided by [SignPath.io](https://signpath.io), certificate by [SignPath Foundation](https://signpath.org).
+- **개인정보처리방침 (Privacy Policy)**: [PRIVACY.md](PRIVACY.md)
+- **보안 정책 (Security Policy)**: [SECURITY.md](SECURITY.md)

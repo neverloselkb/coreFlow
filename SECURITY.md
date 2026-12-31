@@ -10,8 +10,17 @@ CoreFlow 프로젝트의 보안과 안전성 유지에 관심을 가져주셔서
 
 | 버전 | 지원 여부 | 비고 |
 | :--- | :---: | :--- |
-| **v1.0.11 (최신)** | ✅ 지원 | SHA-256 업데이트 무결성 검증 및 표준 Win32 API 적용 |
-| **v1.0.10 이하** | ❌ 미지원 | 앱 내 자동 업데이트 또는 [최신 릴리스](https://github.com/neverloselkb/coreFlow/releases) 설치 권장 |
+| **v1.0.20+ (최신)** | ✅ 지원 | Fail-Closed SHA-256 업데이트 검증, 256-bit CSPRNG 세션 쿠키, 실시간 네트워크 보안 감시 적용 |
+| **v1.0.19 이하** | ❌ 미지원 | 앱 내 자동 업데이트 또는 [최신 릴리스](https://github.com/neverloselkb/coreFlow/releases) 설치 권장 |
+
+---
+
+## 🌐 English Summary (Security & Privacy)
+
+- **Local-Only Architecture**: CoreFlow binds its embedded UI server exclusively to `127.0.0.1` with per-session 256-bit CSPRNG authentication (`HttpOnly; SameSite=Strict`), strict Origin/Sec-Fetch-Site verification, and CSP headers.
+- **Verified Updates**: Official updates are fetched strictly from `https://github.com/neverloselkb/coreFlow/releases/` and verified against GitHub Releases SHA-256 digests (`SHA256SUMS.txt`) using fail-closed verification prior to execution.
+- **Code Signing & Privacy**: See [`CODE_SIGNING_POLICY.md`](CODE_SIGNING_POLICY.md) and [`PRIVACY.md`](PRIVACY.md).
+- **Vulnerability Disclosure**: Please report vulnerabilities privately via **Security → Advisories → Report a vulnerability** on GitHub.
 
 ---
 
