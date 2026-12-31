@@ -3186,12 +3186,50 @@ fn push_netsec_event(
     }
 }
 
-fn get_netsec_alert_summary() -> (u32, u64, String) {
-    if let Ok(g) = get_netsec_event_store().lock() {
+fn get_windows_firewall_enabled_cached() -> bool {
+    static FW_CACHE: OnceLock<Mutex<(bool, Instant)>> = OnceLock::new();
+    let cache = FW_CACHE.get_or_init(|| Mutex::new((true, Instant::now() - Duration::from_secs(60))));
+    if let Ok(mut g) = cache.lock() {
+        if g.1.elapsed() < Duration::from_secs(30) {
+            return g.0;
+        }
+        #[cfg(target_os = "windows")]
+        let enabled = {
+            let fw_priv = reg_read_dword(
+                HKEY_LOCAL_MACHINE,
+                r"SYSTEM\CurrentControlSet\Services\SharedAccess\Parameters\FirewallPolicy\StandardProfile",
+                "EnableFirewall",
+            )
+            .map(|v| v != 0)
+            .unwrap_or(true);
+            let fw_pub = reg_read_dword(
+                HKEY_LOCAL_MACHINE,
+                r"SYSTEM\CurrentControlSet\Services\SharedAccess\Parameters\FirewallPolicy\PublicProfile",
+                "EnableFirewall",
+            )
+            .map(|v| v != 0)
+            .unwrap_or(true);
+            fw_priv && fw_pub
+        };
+        #[cfg(not(target_os = "windows"))]
+        let enabled = true;
+        g.0 = enabled;
+        g.1 = Instant::now();
+        return enabled;
+    }
+    true
+}
+
+fn get_netsec_alert_summary() -> (u32, u64, String, usize, bool, usize) {
+    let (unread, seq, msg) = if let Ok(g) = get_netsec_event_store().lock() {
         (g.unread_alerts, g.latest_alert_seq, g.latest_alert_msg.clone())
     } else {
         (0, 0, String::new())
-    }
+    };
+    let fw_rules = get_fw_rule_store().lock().map(|g| g.len()).unwrap_or(0);
+    let fw_enabled = get_windows_firewall_enabled_cached();
+    let threat_db_cnt = get_threat_db_meta().0;
+    (unread, seq, msg, fw_rules, fw_enabled, threat_db_cnt)
 }
 
 fn ack_netsec_alerts() {
@@ -6352,9 +6390,9 @@ impl StatsCollector {
             0.0
         };
 
-        let (netsec_unread, netsec_alert_seq, netsec_alert_msg) = get_netsec_alert_summary();
+        let (netsec_unread, netsec_alert_seq, netsec_alert_msg, netsec_fw_rules, netsec_fw_enabled, netsec_threat_db) = get_netsec_alert_summary();
         let new_json = format!(
-            r#"{{"cpu":{:.1},"cpu_temp_c":{},"cores":[{}],"total_mem":{},"used_mem":{},"total_swap":{},"used_swap":{},"uptime":{},"cpu_brand":"{}","os_name":"{}","user_name":"{}","startup_enabled":{},"theme":{{"is_light":{},"accent":"{}","accent_rgb":"{}"}},"gpu":{{"name":"{}","usage":{:.1},"vram_used_mb":{:.0},"vram_total_mb":{:.0},"temp_c":{:.1},"power_w":{:.1},"clock_mhz":{}}},"net":{{"rx_mb_s":{:.3},"tx_mb_s":{:.3},"rx_mbps":{:.2},"tx_mbps":{:.2},"rx_total_gb":{:.2},"tx_total_gb":{:.2},"iface":"{}","ping_ms":{:.1},"jitter_ms":{:.1},"online":{},"ping_target":"{}","is_game_ping":{},"game_server_ip":"{}","game_server_port":{},"interfaces":[{}]}},"netsec_alert":{{"unread":{},"seq":{},"msg":"{}"}},"disk_io":{{"read_mb_s":{:.2},"write_mb_s":{:.2}}},"disks":[{}],"game":{{"active":{},"name":"{}","exe":"{}","pid":{},"cpu":{:.1},"mem_mb":{:.1},"run_secs":{},"session_id":"{}","fps":{:.1},"frame_ms":{:.2},"low_1pct_fps":{:.1}}},"game_logs":[{}],"processes":[{}]}}"#,
+            r#"{{"cpu":{:.1},"cpu_temp_c":{},"cores":[{}],"total_mem":{},"used_mem":{},"total_swap":{},"used_swap":{},"uptime":{},"cpu_brand":"{}","os_name":"{}","user_name":"{}","startup_enabled":{},"theme":{{"is_light":{},"accent":"{}","accent_rgb":"{}"}},"gpu":{{"name":"{}","usage":{:.1},"vram_used_mb":{:.0},"vram_total_mb":{:.0},"temp_c":{:.1},"power_w":{:.1},"clock_mhz":{}}},"net":{{"rx_mb_s":{:.3},"tx_mb_s":{:.3},"rx_mbps":{:.2},"tx_mbps":{:.2},"rx_total_gb":{:.2},"tx_total_gb":{:.2},"iface":"{}","ping_ms":{:.1},"jitter_ms":{:.1},"online":{},"ping_target":"{}","is_game_ping":{},"game_server_ip":"{}","game_server_port":{},"interfaces":[{}]}},"netsec_alert":{{"unread":{},"seq":{},"msg":"{}","fw_rules":{},"fw_enabled":{},"threat_db":{}}},"disk_io":{{"read_mb_s":{:.2},"write_mb_s":{:.2}}},"disks":[{}],"game":{{"active":{},"name":"{}","exe":"{}","pid":{},"cpu":{:.1},"mem_mb":{:.1},"run_secs":{},"session_id":"{}","fps":{:.1},"frame_ms":{:.2},"low_1pct_fps":{:.1}}},"game_logs":[{}],"processes":[{}]}}"#,
             global_cpu,
             cpu_temp_json,
             cpus.join(","),
@@ -6395,6 +6433,9 @@ impl StatsCollector {
             netsec_unread,
             netsec_alert_seq,
             json_escape(&netsec_alert_msg),
+            netsec_fw_rules,
+            netsec_fw_enabled,
+            netsec_threat_db,
             disk_read_mb_s,
             disk_write_mb_s,
             disks_json.join(","),
@@ -12132,10 +12173,13 @@ const INDEX_HTML: &str = r#"<!DOCTYPE html>
             <span style="color: var(--text-muted);" id="strip-disk-summary">
               드라이브 스캔 중...
             </span>
+            <span id="strip-netsec-wrap" style="display: inline-flex; align-items: center; gap: 5px; font-weight: 700; color: var(--green);">
+              <span id="strip-netsec-val">보안 안전 · 방화벽 ON</span>
+            </span>
           </div>
-          <span class="badge" style="color: var(--text-secondary);">네트워크 · 디스크 상세 →</span>
+          <span class="badge" style="color: var(--text-secondary);">네트워크 · 보안 상세 →</span>
         </div>
-        <div class="strip-grid-view" style="display: none; grid-template-columns: repeat(5, minmax(0, 1fr)); gap: 8px;">
+        <div class="strip-grid-view" style="display: none; grid-template-columns: repeat(6, minmax(0, 1fr)); gap: 8px;">
           <div class="num-cell">
             <span class="num-lbl">다운로드</span>
             <span class="num-val" id="strip-grid-down">0.00 MB/s</span>
@@ -12160,6 +12204,11 @@ const INDEX_HTML: &str = r#"<!DOCTYPE html>
             <span class="num-lbl">드라이브 볼륨</span>
             <span class="num-val" id="strip-grid-drives" style="font-size: 11px;">스캔 중...</span>
             <span class="num-sub" id="strip-grid-drives-sub">여유 공간</span>
+          </div>
+          <div class="num-cell">
+            <span class="num-lbl">보안 · 방화벽</span>
+            <span class="num-val" id="strip-grid-sec" style="color: var(--green);">안전</span>
+            <span class="num-sub" id="strip-grid-sec-sub">방화벽 ON · 차단 0</span>
           </div>
         </div>
       </section>
@@ -13027,6 +13076,17 @@ const INDEX_HTML: &str = r#"<!DOCTYPE html>
         </div>
         <div class="mini-hud-sub" id="mh-timer-sub">게임 시 플레이타임 표시</div>
       </div>
+
+      <!-- 7. 네트워크 보안 & 방화벽 -->
+      <div class="mini-hud-tile" id="mh-tile-sec" onclick="openSecurityFromMiniHud()" style="cursor:pointer;" title="클릭하여 네트워크 보안 · 방화벽 화면 열기">
+        <div class="mini-hud-label">
+          <span>SEC / FW</span>
+          <span id="mh-sec-fw">차단 0</span>
+        </div>
+        <div class="mini-hud-val" id="mh-sec-val" style="color:var(--green);">안전</div>
+        <div class="mini-hud-sub" id="mh-sec-sub1">방화벽 ON</div>
+        <div class="mini-hud-sub" id="mh-sec-sub2">위협 DB 0개</div>
+      </div>
     </div>
   </div>
 
@@ -13303,6 +13363,10 @@ const INDEX_HTML: &str = r#"<!DOCTYPE html>
             <div class="custom-toggle-card active" id="uicard-hudTimer" onclick="toggleUiPref('hudTimer')">
               <span style="font-size: 12px; font-weight: 500;">플레이타임</span>
               <span class="switch-pill on" id="uipill-hudTimer">ON</span>
+            </div>
+            <div class="custom-toggle-card active" id="uicard-hudSec" onclick="toggleUiPref('hudSec')">
+              <span style="font-size: 12px; font-weight: 500;">보안 · 방화벽</span>
+              <span class="switch-pill on" id="uipill-hudSec">ON</span>
             </div>
           </div>
 
@@ -15072,11 +15136,70 @@ const INDEX_HTML: &str = r#"<!DOCTYPE html>
     }
   }
 
+  function openSecurityFromMiniHud() {
+    const hasUnread = lastStatsData && lastStatsData.raw && lastStatsData.raw.netsec_alert && Number(lastStatsData.raw.netsec_alert.unread || 0) > 0;
+    if (isMiniHud) {
+      toggleMiniHud();
+    }
+    switchTab('netdisk');
+    switchNetDiskSubTab(hasUnread ? 'events' : 'security');
+  }
+
   function handleNetSecLiveAlert(alertObj) {
     if (!alertObj) return;
     const seq = Number(alertObj.seq || 0);
     const unread = Number(alertObj.unread || 0);
+    const fwRules = Number(alertObj.fw_rules || 0);
+    const fwEnabled = alertObj.fw_enabled !== false;
+    const threatDb = Number(alertObj.threat_db || 0);
     updateNetSecUnreadBadges(unread);
+
+    // 1. 통합 대시보드 요약 바 (차트형 + 그리드형) 갱신
+    const stripWrap = document.getElementById('strip-netsec-wrap');
+    const stripVal = document.getElementById('strip-netsec-val');
+    const gridSec = document.getElementById('strip-grid-sec');
+    const gridSecSub = document.getElementById('strip-grid-sec-sub');
+    let statusText = '안전';
+    let statusColor = 'var(--green)';
+    if (!fwEnabled) {
+      statusText = '방화벽 OFF';
+      statusColor = 'var(--red)';
+    } else if (unread > 0) {
+      statusText = `알림 ${unread}건`;
+      statusColor = 'var(--red)';
+    }
+    if (stripWrap) stripWrap.style.color = statusColor;
+    if (stripVal) {
+      stripVal.textContent = `보안 ${statusText} · 방화벽 ${fwEnabled ? 'ON' : 'OFF'}${fwRules > 0 ? ` · 차단 ${fwRules}` : ''}`;
+    }
+    if (gridSec) {
+      gridSec.textContent = statusText;
+      gridSec.style.color = statusColor;
+    }
+    if (gridSecSub) {
+      gridSecSub.textContent = `방화벽 ${fwEnabled ? 'ON' : 'OFF'} · 차단 ${fwRules}`;
+    }
+
+    // 2. 미니 HUD 보안 · 방화벽 타일 갱신
+    const mhFw = document.getElementById('mh-sec-fw');
+    const mhVal = document.getElementById('mh-sec-val');
+    const mhSub1 = document.getElementById('mh-sec-sub1');
+    const mhSub2 = document.getElementById('mh-sec-sub2');
+    if (mhFw) mhFw.textContent = `차단 ${fwRules}`;
+    if (mhVal) {
+      mhVal.textContent = statusText;
+      mhVal.style.color = statusColor;
+    }
+    if (mhSub1) {
+      mhSub1.textContent = `방화벽 ${fwEnabled ? 'ON' : 'OFF'}`;
+      mhSub1.style.color = fwEnabled ? '' : 'var(--red)';
+    }
+    if (mhSub2) {
+      mhSub2.textContent = unread > 0
+        ? `새 알림 ${unread}건 · 클릭`
+        : (threatDb > 0 ? `감시 DB ${fmtNum(threatDb)}개` : '클릭하여 점검');
+    }
+
     if (lastSeenNetSecAlertSeq < 0) {
       lastSeenNetSecAlertSeq = seq;
       return;
@@ -15779,14 +15902,14 @@ const INDEX_HTML: &str = r#"<!DOCTYPE html>
   }
 
   function getMiniHudTargetSize() {
-    const hudKeys = ['hudFps', 'hudCpu', 'hudGpu', 'hudRam', 'hudNet', 'hudTimer'];
+    const hudKeys = ['hudFps', 'hudCpu', 'hudGpu', 'hudRam', 'hudNet', 'hudTimer', 'hudSec'];
     const visibleCount = (typeof uiPrefs !== 'undefined' && uiPrefs)
       ? Math.max(1, hudKeys.filter(k => uiPrefs[k] !== false).length)
-      : 6;
+      : 7;
     if (miniHudWideLayout) {
       const cols = visibleCount;
       const rows = 1;
-      const w = Math.max(280, Math.min(980, visibleCount * 156 + 28));
+      const w = Math.max(280, Math.min(1120, visibleCount * 156 + 28));
       const h = 196;
       return { w, h, cols, rows, visibleCount };
     } else {
@@ -15794,7 +15917,8 @@ const INDEX_HTML: &str = r#"<!DOCTYPE html>
       if (visibleCount === 2) return { w: 400, h: 196, cols: 2, rows: 1, visibleCount };
       if (visibleCount === 3) return { w: 540, h: 196, cols: 3, rows: 1, visibleCount };
       if (visibleCount === 4) return { w: 420, h: 312, cols: 2, rows: 2, visibleCount };
-      return { w: 540, h: 312, cols: 3, rows: 2, visibleCount };
+      if (visibleCount <= 6) return { w: 540, h: 312, cols: 3, rows: 2, visibleCount };
+      return { w: 660, h: 312, cols: 4, rows: 2, visibleCount };
     }
   }
 
@@ -18430,7 +18554,8 @@ const INDEX_HTML: &str = r#"<!DOCTYPE html>
     hudGpu: true,
     hudRam: true,
     hudNet: true,
-    hudTimer: true
+    hudTimer: true,
+    hudSec: true
   };
 
   function normalizeUiPrefsObj(obj) {
@@ -18633,7 +18758,8 @@ const INDEX_HTML: &str = r#"<!DOCTYPE html>
       { key: 'hudGpu', id: 'mh-tile-gpu', label: '🎛️ GPU·온도', sample: '62% · 61°C', color: 'var(--orange)' },
       { key: 'hudRam', id: 'mh-tile-ram', label: '💾 시스템 RAM', sample: '48.2%', color: 'var(--purple)' },
       { key: 'hudNet', id: 'mh-tile-net', label: '🌐 핑·네트워크', sample: '9.2 ms', color: 'var(--cyan)' },
-      { key: 'hudTimer', id: 'mh-tile-timer', label: '⏱️ 플레이타임', sample: '01:24:10', color: 'var(--yellow)' }
+      { key: 'hudTimer', id: 'mh-tile-timer', label: '⏱️ 플레이타임', sample: '01:24:10', color: 'var(--yellow)' },
+      { key: 'hudSec', id: 'mh-tile-sec', label: '🛡️ 보안·방화벽', sample: '안전', color: 'var(--green)' }
     ];
     const activeHudTiles = [];
     hudTiles.forEach(t => {
@@ -18655,7 +18781,7 @@ const INDEX_HTML: &str = r#"<!DOCTYPE html>
     // 4. 설정 모달 UI 토글 카드 & 배지 상태 동기화
     const allToggleKeys = [
       'dashCpu', 'dashRam', 'dashGpu', 'dashFps', 'dashNetDisk', 'dashProcs', 'dashPomo',
-      'hudTopmost', 'hudFps', 'hudCpu', 'hudGpu', 'hudRam', 'hudNet', 'hudTimer'
+      'hudTopmost', 'hudFps', 'hudCpu', 'hudGpu', 'hudRam', 'hudNet', 'hudTimer', 'hudSec'
     ];
     allToggleKeys.forEach(k => {
       const on = uiPrefs[k] !== false;
