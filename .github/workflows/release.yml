@@ -5,6 +5,11 @@ on:
     tags:
       - 'v*'
   workflow_dispatch:
+    inputs:
+      attach_macos_to_tag:
+        description: '기존 릴리스 태그에 macOS Universal ZIP만 추가 (예: v1.0.22, 비워두면 일반 빌드)'
+        required: false
+        default: ''
 
 permissions:
   contents: write
@@ -12,6 +17,7 @@ permissions:
 jobs:
   build-windows:
     name: Build Windows Binaries
+    if: github.event_name != 'workflow_dispatch' || github.event.inputs.attach_macos_to_tag == ''
     runs-on: windows-latest
     steps:
       - name: Checkout code
@@ -36,7 +42,7 @@ jobs:
 
   build-macos:
     name: Build macOS Universal App
-    runs-on: macos-latest
+    runs-on: macos-15-intel
     continue-on-error: true
     timeout-minutes: 20
     steps:
@@ -46,11 +52,11 @@ jobs:
       - name: Setup Rust
         uses: dtolnay/rust-toolchain@stable
         with:
-          targets: x86_64-apple-darwin
+          targets: aarch64-apple-darwin,x86_64-apple-darwin
 
-      - name: Build Apple Silicon (Native)
+      - name: Build Apple Silicon (aarch64)
         run: |
-          if ! cargo build --release --bin CoreFlow 2> build_err.txt; then
+          if ! cargo build --release --target aarch64-apple-darwin --bin CoreFlow 2> build_err.txt; then
             cat build_err.txt
             tail -n 30 build_err.txt | while IFS= read -r line; do
               echo "::error::$line"
@@ -73,12 +79,16 @@ jobs:
           mkdir -p CoreFlow.app/Contents/MacOS
           mkdir -p CoreFlow.app/Contents/Resources
           lipo -create \
-            target/release/CoreFlow \
+            target/aarch64-apple-darwin/release/CoreFlow \
             target/x86_64-apple-darwin/release/CoreFlow \
             -output CoreFlow.app/Contents/MacOS/CoreFlow
           chmod +x CoreFlow.app/Contents/MacOS/CoreFlow
 
-          VERSION_TAG=${GITHUB_REF_NAME#v}
+          RAW_TAG="${{ github.event.inputs.attach_macos_to_tag || github.ref_name }}"
+          VERSION_TAG="${RAW_TAG#v}"
+          if [ -z "$VERSION_TAG" ] || [ "$VERSION_TAG" = "main" ]; then
+            VERSION_TAG=$(grep '^version' Cargo.toml | head -n1 | cut -d'"' -f2)
+          fi
           cat << EOF > CoreFlow.app/Contents/Info.plist
           <?xml version="1.0" encoding="UTF-8"?>
           <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
@@ -114,11 +124,41 @@ jobs:
           name: macos-binaries
           path: CoreFlow-macOS-universal.zip
 
+  attach-macos-release:
+    name: Attach macOS Asset to Existing Release
+    runs-on: ubuntu-latest
+    needs: [build-macos]
+    if: github.event_name == 'workflow_dispatch' && github.event.inputs.attach_macos_to_tag != '' && needs.build-macos.result == 'success'
+    steps:
+      - name: Download macOS Artifacts
+        uses: actions/download-artifact@v4
+        with:
+          name: macos-binaries
+          path: release-assets
+
+      - name: Update SHA256SUMS.txt (preserve existing Windows hashes)
+        run: |
+          TAG="${{ github.event.inputs.attach_macos_to_tag }}"
+          cd release-assets
+          if curl -fsSL "https://github.com/${{ github.repository }}/releases/download/${TAG}/SHA256SUMS.txt" -o SHA256SUMS.orig; then
+            grep -v "CoreFlow-macOS-universal.zip" SHA256SUMS.orig > SHA256SUMS.txt || true
+            rm -f SHA256SUMS.orig
+          fi
+          sha256sum CoreFlow-macOS-universal.zip >> SHA256SUMS.txt
+
+      - name: Upload macOS ZIP & Updated Checksums to Release
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: ${{ github.event.inputs.attach_macos_to_tag }}
+          files: |
+            release-assets/CoreFlow-macOS-universal.zip
+            release-assets/SHA256SUMS.txt
+
   create-release:
     name: Publish GitHub Release
     runs-on: ubuntu-latest
     needs: [build-windows, build-macos]
-    if: always() && needs.build-windows.result == 'success'
+    if: always() && needs.build-windows.result == 'success' && (github.event_name != 'workflow_dispatch' || github.event.inputs.attach_macos_to_tag == '')
     steps:
       - name: Checkout code
         uses: actions/checkout@v4
