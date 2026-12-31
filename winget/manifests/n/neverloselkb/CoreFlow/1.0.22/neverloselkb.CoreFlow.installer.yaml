@@ -1,0 +1,25 @@
+# Created with YamlCreate / CoreFlow Winget Setup
+# yaml-language-server: $schema=https://aka.ms/winget-manifest.installer.1.6.0.schema.json
+
+PackageIdentifier: neverloselkb.CoreFlow
+PackageVersion: 1.0.22
+InstallerLocale: ko-KR
+InstallerType: exe
+Scope: machine
+InstallModes:
+- interactive
+- silent
+InstallerSwitches:
+  Silent: --silent
+  SilentWithProgress: --silent
+UpgradeBehavior: install
+AppsAndFeaturesEntries:
+- DisplayName: CoreFlow — 시스템 모니터링 & 게이밍 스튜디오
+  Publisher: CoreFlow Studio
+  DisplayVersion: 1.0.22
+Installers:
+- Architecture: x64
+  InstallerUrl: https://github.com/neverloselkb/coreFlow/releases/download/v1.0.22/CoreFlow_Setup.exe
+  InstallerSha256: REPLACE_WITH_RELEASE_SHA256_AFTER_V1_0_22_BUILD
+ManifestType: installer
+ManifestVersion: 1.6.0

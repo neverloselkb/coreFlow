@@ -151,15 +151,22 @@ jobs:
             release-assets/CoreFlow-macOS-universal.zip
             release-assets/SHA256SUMS.txt
           tag_name: ${{ github.ref_name }}
-          name: CoreFlow ${{ github.ref_name }} — 실시간 네트워크 보안 모니터(1~3단계) · 방화벽 차단 · 위협 DB · 미니 HUD 보안 타일
+          name: CoreFlow ${{ github.ref_name }} — Winget 무인 설치·제거 지원 및 실시간 네트워크 보안 스위트
           body: |
             ## 🚀 CoreFlow ${{ github.ref_name }} 릴리스 노트
 
-            CoreFlow ${{ github.ref_name }}는 **실시간 TCP/UDP 네트워크 보안 모니터(1~3단계)**, **원클릭 Windows 방화벽 차단·해제**, **공개 악성 IP 위협 DB(약 1,860개) 로컬 대조**, **PC 보안 상태 진단**, 그리고 **통합 대시보드·미니 HUD 보안 타일**을 전면 추가한 대규모 보안 업데이트입니다.
+            CoreFlow ${{ github.ref_name }}는 **Windows 패키지 관리자(Winget) 무인 설치(`--silent` / `/S`) 및 무인 제거(`--uninstall --silent`) 공식 지원**을 추가한 릴리스입니다.
 
             ---
 
-            ### 🛡️ v1.0.21 실시간 네트워크 보안 · 방화벽 · 위협 탐지 스위트 (1~3단계)
+            ### 📦 v1.0.22 Winget 공식 패키지 지원
+            - **`CoreFlow_Setup.exe` 무인 설치(`--silent`, `/S`) 지원**: GUI 창 없이 즉시 설치·바로가기·언인스톨러를 구성하고 정상 종료 코드(`0`)를 반환합니다.
+            - **`Uninstall_CoreFlow.exe` 무인 제거(`--uninstall --silent`) 지원**: `QuietUninstallString`에 무인 제거 스위치를 등록해 `winget uninstall` 및 자동 업데이트가 깔끔하게 동작합니다.
+            - **GitHub Actions Winget 자동 배포 연동**: 향후 새 버전 태그 푸시 시 `winget-releaser`가 자동으로 `microsoft/winget-pkgs` 업데이트 PR을 생성하도록 워크플로를 구성했습니다.
+
+            ---
+
+            ### 🛡️ v1.0.21 실시간 네트워크 보안 · 방화벽 · 위협 탐지 스위트 (1~3단계 — 이전 버전 포함 내용)
             - **1단계 — 실시간 TCP/UDP 연결 감시 & 디지털 서명 검증**:
               - Windows `GetExtendedTcpTable` / `GetExtendedUdpTable`로 모든 활성 TCP/UDP 연결(프로세스, PID, 실행 경로, 로컬/원격 IP·포트, 상태)을 실시간 추적합니다.
               - `Wintrust.dll`(`WinVerifyTrust` + Windows 카탈로그 서명)으로 일반 앱과 Windows 시스템 파일의 서명 여부를 정확히 검증하고, LOLBin(`powershell.exe`, `cmd.exe` 등) 외부 접속·백도어 의심 포트·임시 폴더 미서명 외부 접속을 자동 하이라이트합니다.
@@ -200,3 +207,13 @@ jobs:
             - **macOS**: `CoreFlow-macOS-universal.zip` 다운로드 후 압축 해제 ➔ `CoreFlow.app`을 `/Applications` 폴더로 이동하여 실행 (이후 업데이트는 앱 내에서 원클릭으로 자동 진행됩니다)
           draft: false
           prerelease: false
+
+      - name: Publish to Winget (microsoft/winget-pkgs)
+        env:
+          WINGET_TOKEN: ${{ secrets.WINGET_TOKEN }}
+        if: startsWith(github.ref, 'refs/tags/') && env.WINGET_TOKEN != ''
+        uses: vedantmgoyal9/winget-releaser@main
+        with:
+          identifier: neverloselkb.CoreFlow
+          installers-regex: 'CoreFlow_Setup\.exe$'
+          token: ${{ secrets.WINGET_TOKEN }}

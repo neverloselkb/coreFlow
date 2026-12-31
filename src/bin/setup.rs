@@ -361,6 +361,7 @@ fn register_uninstaller(install_dir: &Path, exe_path: &Path, uninstaller_path: &
         let icon_str = exe_path.to_string_lossy().to_string();
         let loc_str = install_dir.to_string_lossy().to_string();
         let uninst_cmd = format!("\"{}\" --uninstall", uninstaller_path.to_string_lossy());
+        let quiet_uninst_cmd = format!("\"{}\" --uninstall --silent", uninstaller_path.to_string_lossy());
         let size_kb = ((EMBEDDED_COREFLOW_EXE.len() + EMBEDDED_ICON_ICO.len()) / 1024) as u32;
 
         reg_set_sz(hkey, "DisplayName", "CoreFlow — 시스템 모니터링 & 게이밍 스튜디오");
@@ -369,7 +370,7 @@ fn register_uninstaller(install_dir: &Path, exe_path: &Path, uninstaller_path: &
         reg_set_sz(hkey, "DisplayIcon", &icon_str);
         reg_set_sz(hkey, "InstallLocation", &loc_str);
         reg_set_sz(hkey, "UninstallString", &uninst_cmd);
-        reg_set_sz(hkey, "QuietUninstallString", &uninst_cmd);
+        reg_set_sz(hkey, "QuietUninstallString", &quiet_uninst_cmd);
         reg_set_dword(hkey, "NoModify", 1);
         reg_set_dword(hkey, "NoRepair", 1);
         reg_set_dword(hkey, "EstimatedSize", size_kb);
@@ -1803,6 +1804,7 @@ pub fn main() {
     let initial_uninstall_mode =
         exe_is_uninstaller || args.iter().any(|a| a == "--uninstall" || a == "/uninstall");
     let silent_update_mode = args.iter().any(|a| a == "--silent-update");
+    let silent_mode = args.iter().any(|a| a == "--silent" || a == "/S" || a == "/s");
     let already_elevated = args.iter().any(|a| a == "--elevated");
     let mut custom_dir_arg = extract_dir_arg(&args);
 
@@ -1828,6 +1830,9 @@ pub fn main() {
                 }
                 if silent_update_mode {
                     param_str.push_str(" --silent-update");
+                }
+                if silent_mode {
+                    param_str.push_str(" --silent");
                 }
                 if let Some(ref d) = custom_dir_arg {
                     if let Ok(safe_d) = validate_safe_install_dir(d) {
@@ -1875,8 +1880,17 @@ pub fn main() {
                             .map(|p| p.to_string_lossy().to_string())
                             .unwrap_or_else(|| default_install_dir().to_string_lossy().to_string())
                     });
+                    let mut host_args = vec![
+                        "--elevated".to_string(),
+                        "--uninstall".to_string(),
+                        "--dir".to_string(),
+                        target_dir,
+                    ];
+                    if silent_mode {
+                        host_args.push("--silent".to_string());
+                    }
                     if Command::new(&host_exe)
-                        .args(["--elevated", "--uninstall", "--dir", &target_dir])
+                        .args(&host_args)
                         .current_dir(&tmp_dir)
                         .creation_flags(CREATE_NO_WINDOW)
                         .spawn()
@@ -1897,7 +1911,7 @@ pub fn main() {
         thread::sleep(Duration::from_millis(600));
         let target_dir = custom_dir_arg
             .unwrap_or_else(|| default_install_dir().to_string_lossy().to_string());
-        let _ = perform_install(
+        let (ok, _, _) = perform_install(
             &target_dir,
             true,  // 바탕화면 바로가기 갱신
             true,  // 시작 메뉴 바로가기 갱신
@@ -1906,7 +1920,31 @@ pub fn main() {
             true,  // 기존 사용자 데이터 유지
             true,  // 설치 후 즉시 CoreFlow 실행
         );
-        std::process::exit(0);
+        std::process::exit(if ok { 0 } else { 1 });
+    }
+
+    // Winget / 무인 제거 모드 (--uninstall --silent)
+    if initial_uninstall_mode && silent_mode {
+        let target_dir = custom_dir_arg
+            .unwrap_or_else(|| default_install_dir().to_string_lossy().to_string());
+        let (ok, _) = perform_uninstall(&target_dir, true);
+        std::process::exit(if ok { 0 } else { 1 });
+    }
+
+    // Winget / 무인 설치 모드 (--silent 또는 /S): GUI 창 없이 설치 완료 후 즉시 종료 (exit 0)
+    if silent_mode {
+        let target_dir = custom_dir_arg
+            .unwrap_or_else(|| default_install_dir().to_string_lossy().to_string());
+        let (ok, _, _) = perform_install(
+            &target_dir,
+            true,  // 바탕화면 바로가기 생성
+            true,  // 시작 메뉴 바로가기 생성
+            true,  // 언인스톨러 및 프로그램 추가/제거 등록
+            None,  // 자동 실행 설정 유지
+            true,  // 기존 사용자 데이터 유지
+            false, // 무인 설치 시 GUI 자동 실행 안 함 (Winget 표준)
+        );
+        std::process::exit(if ok { 0 } else { 1 });
     }
 
     let listener = TcpListener::bind("127.0.0.1:0").expect("Failed to bind setup port");

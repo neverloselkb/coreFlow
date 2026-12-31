@@ -8895,12 +8895,13 @@ fn sync_uninstaller_registry(
         );
         if uninst_path.exists() {
             let uninst_cmd = format!("\"{}\" --uninstall", uninst_path.to_string_lossy());
+            let quiet_uninst_cmd = format!("\"{}\" --uninstall --silent", uninst_path.to_string_lossy());
             let _ = reg_write_string(HKEY_CURRENT_USER, uninst_key, "UninstallString", &uninst_cmd);
             let _ = reg_write_string(
                 HKEY_CURRENT_USER,
                 uninst_key,
                 "QuietUninstallString",
-                &uninst_cmd,
+                &quiet_uninst_cmd,
             );
         }
     }
