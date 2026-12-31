@@ -37,6 +37,8 @@ jobs:
   build-macos:
     name: Build macOS Universal App
     runs-on: macos-latest
+    continue-on-error: true
+    timeout-minutes: 20
     steps:
       - name: Checkout code
         uses: actions/checkout@v4
@@ -116,6 +118,7 @@ jobs:
     name: Publish GitHub Release
     runs-on: ubuntu-latest
     needs: [build-windows, build-macos]
+    if: always() && needs.build-windows.result == 'success'
     steps:
       - name: Checkout code
         uses: actions/checkout@v4
@@ -127,6 +130,8 @@ jobs:
           path: release-assets
 
       - name: Download macOS Artifacts
+        if: needs.build-macos.result == 'success'
+        continue-on-error: true
         uses: actions/download-artifact@v4
         with:
           name: macos-binaries
@@ -137,19 +142,17 @@ jobs:
           cd release-assets
           zip -9 CoreFlow_Setup-Windows.zip CoreFlow_Setup.exe
           zip -9 CoreFlow-Windows-Portable.zip CoreFlow.exe
-          sha256sum CoreFlow.exe CoreFlow_Setup.exe CoreFlow_Setup-Windows.zip CoreFlow-Windows-Portable.zip CoreFlow-macOS-universal.zip > SHA256SUMS.txt
+          if [ -f CoreFlow-macOS-universal.zip ]; then
+            sha256sum CoreFlow.exe CoreFlow_Setup.exe CoreFlow_Setup-Windows.zip CoreFlow-Windows-Portable.zip CoreFlow-macOS-universal.zip > SHA256SUMS.txt
+          else
+            sha256sum CoreFlow.exe CoreFlow_Setup.exe CoreFlow_Setup-Windows.zip CoreFlow-Windows-Portable.zip > SHA256SUMS.txt
+          fi
 
       - name: Create or Update GitHub Release
         uses: softprops/action-gh-release@v2
         if: startsWith(github.ref, 'refs/tags/')
         with:
-          files: |
-            release-assets/CoreFlow.exe
-            release-assets/CoreFlow_Setup.exe
-            release-assets/CoreFlow_Setup-Windows.zip
-            release-assets/CoreFlow-Windows-Portable.zip
-            release-assets/CoreFlow-macOS-universal.zip
-            release-assets/SHA256SUMS.txt
+          files: release-assets/*
           tag_name: ${{ github.ref_name }}
           name: CoreFlow ${{ github.ref_name }} — Winget 무인 설치·제거 지원 및 실시간 네트워크 보안 스위트
           body: |
