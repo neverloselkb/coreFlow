@@ -271,6 +271,127 @@ struct CatalogInfoW {
 }
 
 #[cfg(target_os = "windows")]
+#[link(name = "Winhttp")]
+extern "system" {
+    fn WinHttpOpen(
+        pszAgentW: *const u16,
+        dwAccessType: u32,
+        pszProxyW: *const u16,
+        pszProxyBypassW: *const u16,
+        dwFlags: u32,
+    ) -> isize;
+    fn WinHttpSetTimeouts(
+        hInternet: isize,
+        nResolveTimeout: i32,
+        nConnectTimeout: i32,
+        nSendTimeout: i32,
+        nReceiveTimeout: i32,
+    ) -> i32;
+    fn WinHttpConnect(
+        hSession: isize,
+        pswzServerName: *const u16,
+        nServerPort: u16,
+        dwReserved: u32,
+    ) -> isize;
+    fn WinHttpOpenRequest(
+        hConnect: isize,
+        pwszVerb: *const u16,
+        pwszObjectName: *const u16,
+        pwszVersion: *const u16,
+        pwszReferrer: *const u16,
+        ppwszAcceptTypes: *const *const u16,
+        dwFlags: u32,
+    ) -> isize;
+    fn WinHttpSendRequest(
+        hRequest: isize,
+        lpszHeaders: *const u16,
+        dwHeadersLength: u32,
+        lpOptional: *const std::ffi::c_void,
+        dwOptionalLength: u32,
+        dwTotalLength: u32,
+        dwContext: usize,
+    ) -> i32;
+    fn WinHttpReceiveResponse(hRequest: isize, lpReserved: *mut std::ffi::c_void) -> i32;
+    fn WinHttpQueryHeaders(
+        hRequest: isize,
+        dwInfoLevel: u32,
+        pwszName: *const u16,
+        lpBuffer: *mut std::ffi::c_void,
+        lpdwBufferLength: *mut u32,
+        lpdwIndex: *mut u32,
+    ) -> i32;
+    fn WinHttpReadData(
+        hRequest: isize,
+        lpBuffer: *mut std::ffi::c_void,
+        dwNumberOfBytesToRead: u32,
+        lpdwNumberOfBytesRead: *mut u32,
+    ) -> i32;
+    fn WinHttpCloseHandle(hInternet: isize) -> i32;
+}
+
+#[cfg(target_os = "windows")]
+#[repr(C)]
+struct DisplayDeviceW {
+    cb: u32,
+    device_name: [u16; 32],
+    device_string: [u16; 128],
+    state_flags: u32,
+    device_id: [u16; 128],
+    device_key: [u16; 128],
+}
+
+#[cfg(target_os = "windows")]
+#[link(name = "User32")]
+extern "system" {
+    fn EnumDisplayDevicesW(
+        lpDevice: *const u16,
+        iDevNum: u32,
+        lpDisplayDevice: *mut DisplayDeviceW,
+        dwFlags: u32,
+    ) -> i32;
+}
+
+#[cfg(target_os = "windows")]
+#[repr(C)]
+struct PdhFmtCounterValueDouble {
+    c_status: u32,
+    _pad: u32,
+    double_value: f64,
+}
+
+#[cfg(target_os = "windows")]
+#[repr(C)]
+struct PdhFmtCounterValueItemW {
+    sz_name: *const u16,
+    fmt_value: PdhFmtCounterValueDouble,
+}
+
+#[cfg(target_os = "windows")]
+#[link(name = "Pdh")]
+extern "system" {
+    fn PdhOpenQueryW(
+        szDataSource: *const u16,
+        dwUserData: usize,
+        phQuery: *mut isize,
+    ) -> i32;
+    fn PdhAddEnglishCounterW(
+        hQuery: isize,
+        szFullCounterPath: *const u16,
+        dwUserData: usize,
+        phCounter: *mut isize,
+    ) -> i32;
+    fn PdhCollectQueryData(hQuery: isize) -> i32;
+    fn PdhGetFormattedCounterArrayW(
+        hCounter: isize,
+        dwFormat: u32,
+        lpdwBufferSize: *mut u32,
+        lpdwItemCount: *mut u32,
+        ItemBuffer: *mut std::ffi::c_void,
+    ) -> i32;
+    fn PdhCloseQuery(hQuery: isize) -> i32;
+}
+
+#[cfg(target_os = "windows")]
 #[link(name = "Wintrust")]
 extern "system" {
     fn WinVerifyTrust(
@@ -1137,35 +1258,211 @@ fn extract_json_str_field(json: &str, field: &str) -> Option<String> {
     None
 }
 
+/// 네이티브 HTTPS GET 요청 (Windows: WinHTTP API, macOS/Linux: curl)
+#[cfg(target_os = "windows")]
+fn https_get_bytes(url: &str, accept_header: Option<&str>, timeout_ms: i32, max_bytes: usize) -> Result<Vec<u8>, String> {
+    let rest = url
+        .strip_prefix("https://")
+        .ok_or_else(|| "HTTPS URL만 지원합니다.".to_string())?;
+    let (host_port, path) = match rest.find('/') {
+        Some(idx) => (&rest[..idx], &rest[idx..]),
+        None => (rest, "/"),
+    };
+    let (host, port) = match host_port.rsplit_once(':') {
+        Some((h, p)) => (h, p.parse::<u16>().unwrap_or(443)),
+        None => (host_port, 443u16),
+    };
+
+    const WINHTTP_ACCESS_TYPE_AUTOMATIC_PROXY: u32 = 4;
+    const WINHTTP_ACCESS_TYPE_DEFAULT_PROXY: u32 = 0;
+    const WINHTTP_FLAG_SECURE: u32 = 0x0080_0000;
+    const WINHTTP_QUERY_STATUS_CODE: u32 = 19;
+    const WINHTTP_QUERY_FLAG_NUMBER: u32 = 0x2000_0000;
+
+    let ua_w = to_wide("CoreFlow-Updater");
+    let host_w = to_wide(host);
+    let verb_w = to_wide("GET");
+    let path_w = to_wide(path);
+
+    let mut session = unsafe {
+        WinHttpOpen(
+            ua_w.as_ptr(),
+            WINHTTP_ACCESS_TYPE_AUTOMATIC_PROXY,
+            std::ptr::null(),
+            std::ptr::null(),
+            0,
+        )
+    };
+    if session == 0 {
+        session = unsafe {
+            WinHttpOpen(
+                ua_w.as_ptr(),
+                WINHTTP_ACCESS_TYPE_DEFAULT_PROXY,
+                std::ptr::null(),
+                std::ptr::null(),
+                0,
+            )
+        };
+    }
+    if session == 0 {
+        return Err("WinHTTP 세션 초기화 실패".to_string());
+    }
+    unsafe {
+        WinHttpSetTimeouts(session, timeout_ms, timeout_ms, timeout_ms, timeout_ms);
+    }
+
+    let connect = unsafe { WinHttpConnect(session, host_w.as_ptr(), port, 0) };
+    if connect == 0 {
+        unsafe { WinHttpCloseHandle(session); }
+        return Err("서버 연결 실패".to_string());
+    }
+
+    let request = unsafe {
+        WinHttpOpenRequest(
+            connect,
+            verb_w.as_ptr(),
+            path_w.as_ptr(),
+            std::ptr::null(),
+            std::ptr::null(),
+            std::ptr::null(),
+            WINHTTP_FLAG_SECURE,
+        )
+    };
+    if request == 0 {
+        unsafe {
+            WinHttpCloseHandle(connect);
+            WinHttpCloseHandle(session);
+        }
+        return Err("HTTPS 요청 생성 실패".to_string());
+    }
+
+    let headers_w = accept_header.map(|h| to_wide(&format!("Accept: {h}\r\n")));
+    let (hdr_ptr, hdr_len) = match &headers_w {
+        Some(w) => (w.as_ptr(), (w.len().saturating_sub(1)) as u32),
+        None => (std::ptr::null(), 0),
+    };
+
+    let sent = unsafe {
+        WinHttpSendRequest(
+            request,
+            hdr_ptr,
+            hdr_len,
+            std::ptr::null(),
+            0,
+            0,
+            0,
+        )
+    };
+    if sent == 0 || unsafe { WinHttpReceiveResponse(request, std::ptr::null_mut()) } == 0 {
+        unsafe {
+            WinHttpCloseHandle(request);
+            WinHttpCloseHandle(connect);
+            WinHttpCloseHandle(session);
+        }
+        return Err("HTTPS 응답 수신 실패".to_string());
+    }
+
+    let mut status_code: u32 = 0;
+    let mut status_len: u32 = std::mem::size_of::<u32>() as u32;
+    let q_ok = unsafe {
+        WinHttpQueryHeaders(
+            request,
+            WINHTTP_QUERY_STATUS_CODE | WINHTTP_QUERY_FLAG_NUMBER,
+            std::ptr::null(),
+            (&mut status_code as *mut u32) as *mut std::ffi::c_void,
+            &mut status_len,
+            std::ptr::null_mut(),
+        )
+    };
+    if q_ok == 0 || !(200..300).contains(&status_code) {
+        unsafe {
+            WinHttpCloseHandle(request);
+            WinHttpCloseHandle(connect);
+            WinHttpCloseHandle(session);
+        }
+        return Err(format!("HTTP 상태 오류 ({status_code})"));
+    }
+
+    let mut data: Vec<u8> = Vec::with_capacity(8192);
+    let mut chunk = [0u8; 16384];
+    loop {
+        let mut read_len: u32 = 0;
+        let ok = unsafe {
+            WinHttpReadData(
+                request,
+                chunk.as_mut_ptr() as *mut std::ffi::c_void,
+                chunk.len() as u32,
+                &mut read_len,
+            )
+        };
+        if ok == 0 {
+            unsafe {
+                WinHttpCloseHandle(request);
+                WinHttpCloseHandle(connect);
+                WinHttpCloseHandle(session);
+            }
+            return Err("HTTPS 본문 읽기 실패".to_string());
+        }
+        if read_len == 0 {
+            break;
+        }
+        if data.len().saturating_add(read_len as usize) > max_bytes {
+            unsafe {
+                WinHttpCloseHandle(request);
+                WinHttpCloseHandle(connect);
+                WinHttpCloseHandle(session);
+            }
+            return Err("응답 크기 한도 초과".to_string());
+        }
+        data.extend_from_slice(&chunk[..read_len as usize]);
+    }
+
+    unsafe {
+        WinHttpCloseHandle(request);
+        WinHttpCloseHandle(connect);
+        WinHttpCloseHandle(session);
+    }
+    Ok(data)
+}
+
+#[cfg(not(target_os = "windows"))]
+fn https_get_bytes(url: &str, accept_header: Option<&str>, timeout_ms: i32, max_bytes: usize) -> Result<Vec<u8>, String> {
+    let timeout_s = ((timeout_ms.max(1000) + 999) / 1000).to_string();
+    let mut cmd = Command::new("curl");
+    cmd.args([
+        "--proto",
+        "=https",
+        "--tlsv1.2",
+        "-sL",
+        "--fail",
+        "--max-time",
+        &timeout_s,
+        "-H",
+        "User-Agent: CoreFlow-Updater",
+    ]);
+    if let Some(acc) = accept_header {
+        cmd.args(["-H", &format!("Accept: {acc}")]);
+    }
+    let out = cmd.arg(url).output().map_err(|_| "curl 실행 실패".to_string())?;
+    if !out.status.success() {
+        return Err("HTTPS 요청 실패".to_string());
+    }
+    if out.stdout.len() > max_bytes {
+        return Err("응답 크기 한도 초과".to_string());
+    }
+    Ok(out.stdout)
+}
+
 /// GitHub Releases API (`neverloselkb/coreFlow`)를 조회하여 최신 버전 및 다운로드 URL 확인
 fn check_github_update() -> String {
     let api_url = format!("https://api.github.com/repos/{GITHUB_REPO}/releases/latest");
-    let curl_bin = if cfg!(windows) { "curl.exe" } else { "curl" };
-    let out = Command::new(curl_bin)
-        .args([
-            "--proto",
-            "=https",
-            "--tlsv1.2",
-            "-sL",
-            "--max-time",
-            "8",
-            "-H",
-            "Accept: application/vnd.github+json",
-            "-H",
-            "User-Agent: CoreFlow-Updater",
-            &api_url,
-        ])
-        .no_window()
-        .output();
-
-    let Ok(output) = out else {
+    let Ok(raw_bytes) = https_get_bytes(&api_url, Some("application/vnd.github+json"), 8000, 2 * 1024 * 1024) else {
         return format!(
             r#"{{"ok":false,"current_version":"{}","error":"네트워크 요청 실행에 실패했습니다."}}"#,
             APP_VERSION
         );
     };
-
-    let body = String::from_utf8_lossy(&output.stdout);
+    let body = String::from_utf8_lossy(&raw_bytes);
     let Some(tag_raw) = extract_json_str_field(&body, "tag_name") else {
         let release_page = format!("https://github.com/{GITHUB_REPO}/releases");
         return format!(
@@ -1352,28 +1649,11 @@ fn extract_tag_and_asset_from_release_url(url: &str) -> Option<(String, String)>
 fn fetch_expected_release_sha256(download_url: &str) -> Result<String, String> {
     let (tag, asset_name) = extract_tag_and_asset_from_release_url(download_url)
         .ok_or_else(|| "유효하지 않은 GitHub Release 에셋 경로입니다.".to_string())?;
-    let curl_bin = if cfg!(windows) { "curl.exe" } else { "curl" };
 
     // 1차: GitHub Releases 태그 API에서 해당 에셋의 공식 sha256 digest 조회
     let api_url = format!("https://api.github.com/repos/{GITHUB_REPO}/releases/tags/{tag}");
-    if let Ok(out) = Command::new(curl_bin)
-        .args([
-            "--proto",
-            "=https",
-            "--tlsv1.2",
-            "-sL",
-            "--max-time",
-            "8",
-            "-H",
-            "Accept: application/vnd.github+json",
-            "-H",
-            "User-Agent: CoreFlow-Updater",
-            &api_url,
-        ])
-        .no_window()
-        .output()
-    {
-        let body = String::from_utf8_lossy(&out.stdout);
+    if let Ok(raw_bytes) = https_get_bytes(&api_url, Some("application/vnd.github+json"), 8000, 2 * 1024 * 1024) {
+        let body = String::from_utf8_lossy(&raw_bytes);
         if let Some(url_pos) = body.find(download_url) {
             let mut window_start = url_pos.saturating_sub(600);
             while window_start > 0 && !body.is_char_boundary(window_start) {
@@ -1397,40 +1677,23 @@ fn fetch_expected_release_sha256(download_url: &str) -> Result<String, String> {
 
     // 2차 폴백: GitHub API 호출 제한(Rate Limit) 등에 대비해 공식 배포 에셋 SHA256SUMS.txt 대조
     let sums_url = format!("https://github.com/{GITHUB_REPO}/releases/download/{tag}/SHA256SUMS.txt");
-    if let Ok(out) = Command::new(curl_bin)
-        .args([
-            "--proto",
-            "=https",
-            "--tlsv1.2",
-            "-sL",
-            "--fail",
-            "--max-time",
-            "8",
-            "-H",
-            "User-Agent: CoreFlow-Updater",
-            &sums_url,
-        ])
-        .no_window()
-        .output()
-    {
-        if out.status.success() {
-            let text = String::from_utf8_lossy(&out.stdout);
-            for line in text.lines() {
-                let mut parts = line.split_whitespace();
-                let Some(hash_part) = parts.next() else {
-                    continue;
-                };
-                let Some(file_part) = parts.next() else {
-                    continue;
-                };
-                let clean_file = file_part.trim_start_matches('*');
-                let clean_hash = hash_part.trim().to_ascii_lowercase();
-                if clean_file.eq_ignore_ascii_case(&asset_name)
-                    && clean_hash.len() == 64
-                    && clean_hash.chars().all(|c| c.is_ascii_hexdigit())
-                {
-                    return Ok(clean_hash);
-                }
+    if let Ok(raw_bytes) = https_get_bytes(&sums_url, None, 8000, 512 * 1024) {
+        let text = String::from_utf8_lossy(&raw_bytes);
+        for line in text.lines() {
+            let mut parts = line.split_whitespace();
+            let Some(hash_part) = parts.next() else {
+                continue;
+            };
+            let Some(file_part) = parts.next() else {
+                continue;
+            };
+            let clean_file = file_part.trim_start_matches('*');
+            let clean_hash = hash_part.trim().to_ascii_lowercase();
+            if clean_file.eq_ignore_ascii_case(&asset_name)
+                && clean_hash.len() == 64
+                && clean_hash.chars().all(|c| c.is_ascii_hexdigit())
+            {
+                return Ok(clean_hash);
             }
         }
     }
@@ -1504,25 +1767,13 @@ fn perform_github_self_update(download_url: &str, state: &Arc<Mutex<SharedMeta>>
     ));
     let _ = std::fs::remove_file(&tmp_installer);
 
-    let status = Command::new("curl.exe")
-        .args([
-            "--proto",
-            "=https",
-            "--tlsv1.2",
-            "-sL",
-            "--fail",
-            "--max-time",
-            "120",
-            "-H",
-            "User-Agent: CoreFlow-Updater",
-            "-o",
-        ])
-        .arg(&tmp_installer)
-        .arg(download_url)
-        .no_window()
-        .status();
+    let downloaded = https_get_bytes(download_url, None, 120_000, 64 * 1024 * 1024)
+        .and_then(|bytes| {
+            std::fs::write(&tmp_installer, &bytes)
+                .map_err(|_| "다운로드한 설치 파일 저장에 실패했습니다.".to_string())
+        });
 
-    if !status.map(|s| s.success()).unwrap_or(false) {
+    if downloaded.is_err() {
         let _ = std::fs::remove_file(&tmp_installer);
         return r#"{"ok":false,"error":"GitHub Releases에서 CoreFlow_Setup.exe 설치 파일을 다운로드하지 못했습니다."}"#.to_string();
     }
@@ -1551,7 +1802,6 @@ fn perform_github_self_update(download_url: &str, state: &Arc<Mutex<SharedMeta>>
     let spawn_res = Command::new(&tmp_installer)
         .args(["--silent-update", "--dir", &current_install_dir])
         .current_dir(std::env::temp_dir())
-        .no_window()
         .spawn();
 
     if spawn_res.is_err() {
@@ -3302,58 +3552,140 @@ fn spawn_gpu_monitor(gpu_state: Arc<Mutex<GpuMetrics>>) {
 }
 
 #[cfg(target_os = "windows")]
-fn poll_generic_windows_gpu(gpu_state: &Arc<Mutex<GpuMetrics>>) {
-    static GENERIC_GPU_INFO: std::sync::OnceLock<(String, f32)> = std::sync::OnceLock::new();
-    let (gpu_name, total_vram_mb) = GENERIC_GPU_INFO.get_or_init(|| {
-        let output = Command::new("powershell")
-            .args([
-                "-NoProfile",
-                "-NonInteractive",
-                "-Command",
-                r#"$v = Get-CimInstance Win32_VideoController | Where-Object { $_.AdapterRAM -gt 100000000 } | Select-Object -First 1; if ($v) { "$($v.Name)|$([Math]::Round($v.AdapterRAM / 1048576))" } else { "AMD / Intel Graphics|4096" }"#,
-            ])
-            .no_window()
-            .output()
-            .ok();
-        if let Some(out) = output {
-            let s = String::from_utf8_lossy(&out.stdout).trim().to_string();
-            let parts: Vec<&str> = s.split('|').collect();
-            if parts.len() == 2 {
-                let name = parts[0].to_string();
-                let vram = parts[1].parse::<f32>().unwrap_or(4096.0);
-                return (name, vram);
-            }
+fn detect_primary_gpu_name_win32() -> String {
+    const DISPLAY_DEVICE_PRIMARY_DEVICE: u32 = 0x0000_0004;
+    let mut fallback = String::new();
+    for idx in 0..8u32 {
+        let mut dd = DisplayDeviceW {
+            cb: std::mem::size_of::<DisplayDeviceW>() as u32,
+            device_name: [0u16; 32],
+            device_string: [0u16; 128],
+            state_flags: 0,
+            device_id: [0u16; 128],
+            device_key: [0u16; 128],
+        };
+        if unsafe { EnumDisplayDevicesW(std::ptr::null(), idx, &mut dd, 0) } == 0 {
+            break;
         }
-        ("AMD / Intel Graphics".to_string(), 4096.0)
-    });
+        let end = dd
+            .device_string
+            .iter()
+            .position(|&c| c == 0)
+            .unwrap_or(dd.device_string.len());
+        let name = String::from_utf16_lossy(&dd.device_string[..end]).trim().to_string();
+        if name.is_empty() {
+            continue;
+        }
+        if (dd.state_flags & DISPLAY_DEVICE_PRIMARY_DEVICE) != 0 {
+            return name;
+        }
+        if fallback.is_empty() {
+            fallback = name;
+        }
+    }
+    if fallback.is_empty() {
+        "AMD / Intel Graphics".to_string()
+    } else {
+        fallback
+    }
+}
 
-    let output = Command::new("powershell")
-        .args([
-            "-NoProfile",
-            "-NonInteractive",
-            "-Command",
-            r#"$u = Get-Counter '\GPU Engine(*engtype_3D*)\Utilization Percentage' -ErrorAction SilentlyContinue | Select-Object -ExpandProperty CounterSamples | Measure-Object -Property CookedValue -Sum | Select-Object -ExpandProperty Sum; $m = Get-Counter '\GPU Local Adapter Memory(*)\Local Usage' -ErrorAction SilentlyContinue | Select-Object -ExpandProperty CounterSamples | Measure-Object -Property CookedValue -Sum | Select-Object -ExpandProperty Sum; "$([Math]::Round($u, 1))|$([Math]::Round($m / 1048576))""#,
-        ])
-        .no_window()
-        .output()
-        .ok();
+#[cfg(target_os = "windows")]
+fn pdh_sum_counter_array(counter: isize) -> f64 {
+    const PDH_FMT_DOUBLE: u32 = 0x0000_0200;
+    let mut buf_size: u32 = 0;
+    let mut item_count: u32 = 0;
+    unsafe {
+        let _ = PdhGetFormattedCounterArrayW(
+            counter,
+            PDH_FMT_DOUBLE,
+            &mut buf_size,
+            &mut item_count,
+            std::ptr::null_mut(),
+        );
+    }
+    if buf_size == 0 || item_count == 0 {
+        return 0.0;
+    }
+    let mut buf = vec![0u8; buf_size as usize];
+    let st = unsafe {
+        PdhGetFormattedCounterArrayW(
+            counter,
+            PDH_FMT_DOUBLE,
+            &mut buf_size,
+            &mut item_count,
+            buf.as_mut_ptr() as *mut std::ffi::c_void,
+        )
+    };
+    if st != 0 {
+        return 0.0;
+    }
+    let items = unsafe {
+        std::slice::from_raw_parts(
+            buf.as_ptr() as *const PdhFmtCounterValueItemW,
+            item_count as usize,
+        )
+    };
+    let mut sum = 0.0f64;
+    for item in items {
+        if item.fmt_value.c_status == 0 && item.fmt_value.double_value.is_finite() {
+            sum += item.fmt_value.double_value.max(0.0);
+        }
+    }
+    sum
+}
 
-    if let Some(out) = output {
-        let s = String::from_utf8_lossy(&out.stdout).trim().to_string();
-        let parts: Vec<&str> = s.split('|').collect();
-        if parts.len() == 2 {
-            let usage = parts[0].parse::<f32>().unwrap_or(0.0).clamp(0.0, 100.0);
-            let vram_used = parts[1].parse::<f32>().unwrap_or(0.0);
+#[cfg(target_os = "windows")]
+fn poll_generic_windows_gpu(gpu_state: &Arc<Mutex<GpuMetrics>>) {
+    static GENERIC_GPU_NAME: OnceLock<String> = OnceLock::new();
+    let gpu_name = GENERIC_GPU_NAME.get_or_init(detect_primary_gpu_name_win32);
+
+    // 네이티브 Windows PDH API로 AMD/Intel GPU 3D 점유율 및 로컬 VRAM 사용량 조회 (PowerShell 미사용)
+    let mut query: isize = 0;
+    if unsafe { PdhOpenQueryW(std::ptr::null(), 0, &mut query) } != 0 || query == 0 {
+        return;
+    }
+
+    let util_path = to_wide(r"\GPU Engine(*engtype_3D*)\Utilization Percentage");
+    let mem_path = to_wide(r"\GPU Local Adapter Memory(*)\Local Usage");
+    let mut util_counter: isize = 0;
+    let mut mem_counter: isize = 0;
+
+    let has_util = unsafe { PdhAddEnglishCounterW(query, util_path.as_ptr(), 0, &mut util_counter) } == 0;
+    let has_mem = unsafe { PdhAddEnglishCounterW(query, mem_path.as_ptr(), 0, &mut mem_counter) } == 0;
+
+    if has_util || has_mem {
+        unsafe {
+            let _ = PdhCollectQueryData(query);
+        }
+        thread::sleep(Duration::from_millis(250));
+        if unsafe { PdhCollectQueryData(query) } == 0 {
+            let usage = if has_util {
+                (pdh_sum_counter_array(util_counter) as f32).clamp(0.0, 100.0)
+            } else {
+                0.0
+            };
+            let vram_used = if has_mem {
+                (pdh_sum_counter_array(mem_counter) / 1_048_576.0) as f32
+            } else {
+                0.0
+            };
             if let Ok(mut g) = gpu_state.lock() {
                 g.name = gpu_name.clone();
                 g.usage_pct = usage;
                 g.vram_used_mb = vram_used;
-                g.vram_total_mb = *total_vram_mb;
+                if g.vram_total_mb <= 0.0 {
+                    g.vram_total_mb = 4096.0;
+                }
                 if g.temp_c <= 0.0 {
                     g.temp_c = 40.0 + (usage * 0.35);
                 }
             }
         }
+    }
+
+    unsafe {
+        let _ = PdhCloseQuery(query);
     }
 }
 
@@ -3407,28 +3739,25 @@ fn spawn_gpu_monitor(gpu_state: Arc<Mutex<GpuMetrics>>) {
 
 #[cfg(target_os = "windows")]
 fn detect_system_cpu_temp() -> Option<f32> {
-    // 1. WMI root/LibreHardwareMonitor 또는 root/OpenHardwareMonitor
-    // 2. WMI MSAcpi_ThermalZoneTemperature (노트북 또는 ACPI 센서 지원 메인보드)
-    let output = Command::new("powershell")
-        .args([
-            "-NoProfile",
-            "-NonInteractive",
-            "-Command",
-            r#"$t = Get-CimInstance -Namespace 'root/LibreHardwareMonitor' -ClassName Sensor -Filter "SensorType='Temperature' AND (Name LIKE '%CPU%' OR Name LIKE '%Core%')" -ErrorAction SilentlyContinue | Select-Object -ExpandProperty Value -First 1; if ($t) { [Math]::Round($t, 1); exit }; $t = Get-CimInstance -Namespace 'root/OpenHardwareMonitor' -ClassName Sensor -Filter "SensorType='Temperature' AND (Name LIKE '%CPU%' OR Name LIKE '%Core%')" -ErrorAction SilentlyContinue | Select-Object -ExpandProperty Value -First 1; if ($t) { [Math]::Round($t, 1); exit }; $t = Get-CimInstance -Namespace 'root/wmi' -ClassName MSAcpi_ThermalZoneTemperature -ErrorAction SilentlyContinue | Select-Object -ExpandProperty CurrentTemperature -First 1; if ($t) { [Math]::Round(($t - 2732) / 10.0, 1); exit }"#,
-        ])
-        .no_window()
-        .output()
-        .ok()?;
-
-    if output.status.success() {
-        let s = String::from_utf8_lossy(&output.stdout).trim().to_string();
-        if let Ok(val) = s.parse::<f32>() {
-            if (10.0..125.0).contains(&val) {
-                return Some(val);
-            }
+    // PowerShell/WMI 서브프로세스 없이 sysinfo 네이티브 센서 API로 CPU 온도 조회
+    let components = sysinfo::Components::new_with_refreshed_list();
+    let mut best: Option<f32> = None;
+    for comp in &components {
+        let label = comp.label().to_ascii_lowercase();
+        let Some(temp) = comp.temperature() else {
+            continue;
+        };
+        if !(10.0..125.0).contains(&temp) {
+            continue;
+        }
+        if label.contains("cpu") || label.contains("package") || label.contains("tctl") || label.contains("tdie") || label.contains("core") {
+            return Some(temp);
+        }
+        if best.is_none() {
+            best = Some(temp);
         }
     }
-    None
+    best
 }
 
 #[cfg(target_os = "macos")]
@@ -7254,10 +7583,9 @@ fn handle_legacy_silent_update(args: &[String]) -> bool {
         );
     }
 
-    // 언인스톨러(Uninstall_CoreFlow.exe) 및 Windows '설치된 앱' 레지스트리 버전도 함께 최신화
+    // 언인스톨러(Uninstall_CoreFlow.exe) 및 Windows '설치된 앱' 레지스트리 버전 동기화
     let uninst_exe = target_dir.join("Uninstall_CoreFlow.exe");
     sync_uninstaller_registry(&target_dir, &target_exe, &uninst_exe);
-    let _ = refresh_uninstaller_binary_if_outdated(&target_dir);
 
     append_watchdog_log("설치 경로 자가 복구 완료 → 설치된 최신 버전으로 재실행");
     let _ = Command::new(&target_exe).current_dir(&target_dir).spawn();
@@ -7314,82 +7642,6 @@ fn sync_uninstaller_registry(
     }
 }
 
-#[cfg(target_os = "windows")]
-fn is_uninstaller_binary_up_to_date(uninst_path: &std::path::Path) -> bool {
-    let Ok(bytes) = std::fs::read(uninst_path) else {
-        return false;
-    };
-    let expected_badge = format!("v{} Release", APP_VERSION);
-    let needle = expected_badge.as_bytes();
-    if bytes.windows(needle.len()).any(|w| w == needle) {
-        return true;
-    }
-    // VS_VERSIONINFO 내 UTF-16LE "ProductVersion\0" + APP_VERSION 확인
-    let mut utf16_needle = Vec::new();
-    for ch in "ProductVersion\0".encode_utf16() {
-        utf16_needle.extend_from_slice(&ch.to_le_bytes());
-    }
-    for ch in APP_VERSION.encode_utf16().chain(std::iter::once(0)) {
-        utf16_needle.extend_from_slice(&ch.to_le_bytes());
-    }
-    bytes
-        .windows(utf16_needle.len())
-        .any(|w| w == utf16_needle.as_slice())
-}
-
-#[cfg(target_os = "windows")]
-fn refresh_uninstaller_binary_if_outdated(install_dir: &std::path::Path) -> bool {
-    let uninst_path = install_dir.join("Uninstall_CoreFlow.exe");
-    if !uninst_path.exists() || is_uninstaller_binary_up_to_date(&uninst_path) {
-        return true;
-    }
-    let setup_url = format!(
-        "https://github.com/{GITHUB_REPO}/releases/download/v{APP_VERSION}/CoreFlow_Setup.exe"
-    );
-    let tmp_setup = secure_update_staging_dir().join(format!(
-        "CoreFlow_Uninstaller_Sync_{}.exe",
-        std::process::id()
-    ));
-    let _ = std::fs::remove_file(&tmp_setup);
-
-    let ok = Command::new("curl.exe")
-        .args([
-            "--proto",
-            "=https",
-            "--tlsv1.2",
-            "-sL",
-            "--fail",
-            "--max-time",
-            "60",
-            "-H",
-            "User-Agent: CoreFlow-Updater",
-            "-o",
-        ])
-        .arg(&tmp_setup)
-        .arg(&setup_url)
-        .no_window()
-        .status()
-        .map(|s| s.success())
-        .unwrap_or(false);
-
-    if !ok || verify_downloaded_installer(&tmp_setup, &setup_url).is_err() {
-        let _ = std::fs::remove_file(&tmp_setup);
-        return false;
-    }
-
-    let old_uninst = install_dir.join("Uninstall_CoreFlow.old");
-    let _ = std::fs::remove_file(&old_uninst);
-    let mut copied = std::fs::copy(&tmp_setup, &uninst_path).is_ok();
-    if !copied {
-        if std::fs::rename(&uninst_path, &old_uninst).is_ok() {
-            copied = std::fs::copy(&tmp_setup, &uninst_path).is_ok();
-            let _ = std::fs::remove_file(&old_uninst);
-        }
-    }
-    let _ = std::fs::remove_file(&tmp_setup);
-    copied
-}
-
 /// 시작 프로그램 레지스트리 및 설치된 언인스톨러 버전 정보를 현재 실행 중인 설치본과 동기화
 /// (설치 관리자가 등록한 `CoreFlowMonitor` 항목과 앱이 등록한 `CoreFlow` 항목을 하나로 통합)
 #[cfg(target_os = "windows")]
@@ -7409,12 +7661,6 @@ fn sync_startup_registry_path() {
         let _ = std::fs::remove_file(dir.join("Uninstall_CoreFlow.old"));
         let uninst_path = dir.join("Uninstall_CoreFlow.exe");
         sync_uninstaller_registry(dir, &exe, &uninst_path);
-        if uninst_path.exists() && !is_uninstaller_binary_up_to_date(&uninst_path) {
-            let dir_owned = dir.to_path_buf();
-            thread::spawn(move || {
-                let _ = refresh_uninstaller_binary_if_outdated(&dir_owned);
-            });
-        }
     }
 
     let run_key = r"Software\Microsoft\Windows\CurrentVersion\Run";
