@@ -271,65 +271,6 @@ struct CatalogInfoW {
 }
 
 #[cfg(target_os = "windows")]
-#[link(name = "Winhttp")]
-extern "system" {
-    fn WinHttpOpen(
-        pszAgentW: *const u16,
-        dwAccessType: u32,
-        pszProxyW: *const u16,
-        pszProxyBypassW: *const u16,
-        dwFlags: u32,
-    ) -> isize;
-    fn WinHttpSetTimeouts(
-        hInternet: isize,
-        nResolveTimeout: i32,
-        nConnectTimeout: i32,
-        nSendTimeout: i32,
-        nReceiveTimeout: i32,
-    ) -> i32;
-    fn WinHttpConnect(
-        hSession: isize,
-        pswzServerName: *const u16,
-        nServerPort: u16,
-        dwReserved: u32,
-    ) -> isize;
-    fn WinHttpOpenRequest(
-        hConnect: isize,
-        pwszVerb: *const u16,
-        pwszObjectName: *const u16,
-        pwszVersion: *const u16,
-        pwszReferrer: *const u16,
-        ppwszAcceptTypes: *const *const u16,
-        dwFlags: u32,
-    ) -> isize;
-    fn WinHttpSendRequest(
-        hRequest: isize,
-        lpszHeaders: *const u16,
-        dwHeadersLength: u32,
-        lpOptional: *const std::ffi::c_void,
-        dwOptionalLength: u32,
-        dwTotalLength: u32,
-        dwContext: usize,
-    ) -> i32;
-    fn WinHttpReceiveResponse(hRequest: isize, lpReserved: *mut std::ffi::c_void) -> i32;
-    fn WinHttpQueryHeaders(
-        hRequest: isize,
-        dwInfoLevel: u32,
-        pwszName: *const u16,
-        lpBuffer: *mut std::ffi::c_void,
-        lpdwBufferLength: *mut u32,
-        lpdwIndex: *mut u32,
-    ) -> i32;
-    fn WinHttpReadData(
-        hRequest: isize,
-        lpBuffer: *mut std::ffi::c_void,
-        dwNumberOfBytesToRead: u32,
-        lpdwNumberOfBytesRead: *mut u32,
-    ) -> i32;
-    fn WinHttpCloseHandle(hInternet: isize) -> i32;
-}
-
-#[cfg(target_os = "windows")]
 #[repr(C)]
 struct DisplayDeviceW {
     cb: u32,
@@ -1258,177 +1199,11 @@ fn extract_json_str_field(json: &str, field: &str) -> Option<String> {
     None
 }
 
-/// 네이티브 HTTPS GET 요청 (Windows: WinHTTP API, macOS/Linux: curl)
-#[cfg(target_os = "windows")]
-fn https_get_bytes(url: &str, accept_header: Option<&str>, timeout_ms: i32, max_bytes: usize) -> Result<Vec<u8>, String> {
-    let rest = url
-        .strip_prefix("https://")
-        .ok_or_else(|| "HTTPS URL만 지원합니다.".to_string())?;
-    let (host_port, path) = match rest.find('/') {
-        Some(idx) => (&rest[..idx], &rest[idx..]),
-        None => (rest, "/"),
-    };
-    let (host, port) = match host_port.rsplit_once(':') {
-        Some((h, p)) => (h, p.parse::<u16>().unwrap_or(443)),
-        None => (host_port, 443u16),
-    };
-
-    const WINHTTP_ACCESS_TYPE_AUTOMATIC_PROXY: u32 = 4;
-    const WINHTTP_ACCESS_TYPE_DEFAULT_PROXY: u32 = 0;
-    const WINHTTP_FLAG_SECURE: u32 = 0x0080_0000;
-    const WINHTTP_QUERY_STATUS_CODE: u32 = 19;
-    const WINHTTP_QUERY_FLAG_NUMBER: u32 = 0x2000_0000;
-
-    let ua_w = to_wide("CoreFlow-Updater");
-    let host_w = to_wide(host);
-    let verb_w = to_wide("GET");
-    let path_w = to_wide(path);
-
-    let mut session = unsafe {
-        WinHttpOpen(
-            ua_w.as_ptr(),
-            WINHTTP_ACCESS_TYPE_AUTOMATIC_PROXY,
-            std::ptr::null(),
-            std::ptr::null(),
-            0,
-        )
-    };
-    if session == 0 {
-        session = unsafe {
-            WinHttpOpen(
-                ua_w.as_ptr(),
-                WINHTTP_ACCESS_TYPE_DEFAULT_PROXY,
-                std::ptr::null(),
-                std::ptr::null(),
-                0,
-            )
-        };
-    }
-    if session == 0 {
-        return Err("WinHTTP 세션 초기화 실패".to_string());
-    }
-    unsafe {
-        WinHttpSetTimeouts(session, timeout_ms, timeout_ms, timeout_ms, timeout_ms);
-    }
-
-    let connect = unsafe { WinHttpConnect(session, host_w.as_ptr(), port, 0) };
-    if connect == 0 {
-        unsafe { WinHttpCloseHandle(session); }
-        return Err("서버 연결 실패".to_string());
-    }
-
-    let request = unsafe {
-        WinHttpOpenRequest(
-            connect,
-            verb_w.as_ptr(),
-            path_w.as_ptr(),
-            std::ptr::null(),
-            std::ptr::null(),
-            std::ptr::null(),
-            WINHTTP_FLAG_SECURE,
-        )
-    };
-    if request == 0 {
-        unsafe {
-            WinHttpCloseHandle(connect);
-            WinHttpCloseHandle(session);
-        }
-        return Err("HTTPS 요청 생성 실패".to_string());
-    }
-
-    let headers_w = accept_header.map(|h| to_wide(&format!("Accept: {h}\r\n")));
-    let (hdr_ptr, hdr_len) = match &headers_w {
-        Some(w) => (w.as_ptr(), (w.len().saturating_sub(1)) as u32),
-        None => (std::ptr::null(), 0),
-    };
-
-    let sent = unsafe {
-        WinHttpSendRequest(
-            request,
-            hdr_ptr,
-            hdr_len,
-            std::ptr::null(),
-            0,
-            0,
-            0,
-        )
-    };
-    if sent == 0 || unsafe { WinHttpReceiveResponse(request, std::ptr::null_mut()) } == 0 {
-        unsafe {
-            WinHttpCloseHandle(request);
-            WinHttpCloseHandle(connect);
-            WinHttpCloseHandle(session);
-        }
-        return Err("HTTPS 응답 수신 실패".to_string());
-    }
-
-    let mut status_code: u32 = 0;
-    let mut status_len: u32 = std::mem::size_of::<u32>() as u32;
-    let q_ok = unsafe {
-        WinHttpQueryHeaders(
-            request,
-            WINHTTP_QUERY_STATUS_CODE | WINHTTP_QUERY_FLAG_NUMBER,
-            std::ptr::null(),
-            (&mut status_code as *mut u32) as *mut std::ffi::c_void,
-            &mut status_len,
-            std::ptr::null_mut(),
-        )
-    };
-    if q_ok == 0 || !(200..300).contains(&status_code) {
-        unsafe {
-            WinHttpCloseHandle(request);
-            WinHttpCloseHandle(connect);
-            WinHttpCloseHandle(session);
-        }
-        return Err(format!("HTTP 상태 오류 ({status_code})"));
-    }
-
-    let mut data: Vec<u8> = Vec::with_capacity(8192);
-    let mut chunk = [0u8; 16384];
-    loop {
-        let mut read_len: u32 = 0;
-        let ok = unsafe {
-            WinHttpReadData(
-                request,
-                chunk.as_mut_ptr() as *mut std::ffi::c_void,
-                chunk.len() as u32,
-                &mut read_len,
-            )
-        };
-        if ok == 0 {
-            unsafe {
-                WinHttpCloseHandle(request);
-                WinHttpCloseHandle(connect);
-                WinHttpCloseHandle(session);
-            }
-            return Err("HTTPS 본문 읽기 실패".to_string());
-        }
-        if read_len == 0 {
-            break;
-        }
-        if data.len().saturating_add(read_len as usize) > max_bytes {
-            unsafe {
-                WinHttpCloseHandle(request);
-                WinHttpCloseHandle(connect);
-                WinHttpCloseHandle(session);
-            }
-            return Err("응답 크기 한도 초과".to_string());
-        }
-        data.extend_from_slice(&chunk[..read_len as usize]);
-    }
-
-    unsafe {
-        WinHttpCloseHandle(request);
-        WinHttpCloseHandle(connect);
-        WinHttpCloseHandle(session);
-    }
-    Ok(data)
-}
-
-#[cfg(not(target_os = "windows"))]
+/// HTTPS GET 요청 (Windows 10/11 기본 내장 `curl.exe` / macOS·Linux `curl` 사용 — PE IAT에 WinHTTP 미노출)
 fn https_get_bytes(url: &str, accept_header: Option<&str>, timeout_ms: i32, max_bytes: usize) -> Result<Vec<u8>, String> {
     let timeout_s = ((timeout_ms.max(1000) + 999) / 1000).to_string();
-    let mut cmd = Command::new("curl");
+    let curl_bin = if cfg!(windows) { "curl.exe" } else { "curl" };
+    let mut cmd = Command::new(curl_bin);
     cmd.args([
         "--proto",
         "=https",
@@ -1443,7 +1218,11 @@ fn https_get_bytes(url: &str, accept_header: Option<&str>, timeout_ms: i32, max_
     if let Some(acc) = accept_header {
         cmd.args(["-H", &format!("Accept: {acc}")]);
     }
-    let out = cmd.arg(url).output().map_err(|_| "curl 실행 실패".to_string())?;
+    let out = cmd
+        .arg(url)
+        .no_window()
+        .output()
+        .map_err(|_| "curl 실행 실패".to_string())?;
     if !out.status.success() {
         return Err("HTTPS 요청 실패".to_string());
     }
