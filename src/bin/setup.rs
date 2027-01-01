@@ -236,6 +236,7 @@ extern "system" {
 }
 
 const HKEY_CURRENT_USER: isize = -2147483647i32 as isize;
+const HKEY_LOCAL_MACHINE: isize = -2147483646i32 as isize;
 const KEY_SET_VALUE: u32 = 0x0002;
 const KEY_QUERY_VALUE: u32 = 0x0001;
 const KEY_WRITE: u32 = 0x20006;
@@ -339,13 +340,20 @@ fn reg_set_dword(hkey: isize, name: &str, value: u32) -> bool {
 }
 
 /// Windows '설치된 앱(프로그램 추가/제거)' 레지스트리 등록
+/// 관리자 권한 설치(Scope: machine) 시 HKLM에 등록하여 Winget/시스템 ARP 인식을 보장하고, 일반 권한 시 HKCU에 폴백
 fn register_uninstaller(install_dir: &Path, exe_path: &Path, uninstaller_path: &Path) -> bool {
     let subkey = to_wide_null("Software\\Microsoft\\Windows\\CurrentVersion\\Uninstall\\CoreFlow");
     let mut hkey: isize = 0;
     let mut disp: u32 = 0;
     unsafe {
-        if RegCreateKeyExW(
-            HKEY_CURRENT_USER,
+        let is_admin = IsUserAnAdmin() != 0;
+        let primary_root = if is_admin {
+            HKEY_LOCAL_MACHINE
+        } else {
+            HKEY_CURRENT_USER
+        };
+        let mut created = RegCreateKeyExW(
+            primary_root,
             subkey.as_ptr(),
             0,
             std::ptr::null(),
@@ -354,9 +362,26 @@ fn register_uninstaller(install_dir: &Path, exe_path: &Path, uninstaller_path: &
             std::ptr::null(),
             &mut hkey,
             &mut disp,
-        ) != 0
-        {
+        ) == 0;
+        if !created && is_admin {
+            created = RegCreateKeyExW(
+                HKEY_CURRENT_USER,
+                subkey.as_ptr(),
+                0,
+                std::ptr::null(),
+                0,
+                KEY_WRITE,
+                std::ptr::null(),
+                &mut hkey,
+                &mut disp,
+            ) == 0;
+        }
+        if !created {
             return false;
+        }
+        if is_admin {
+            // HKLM 등록 시 이전 HKCU 중복 항목 정리
+            let _ = RegDeleteKeyW(HKEY_CURRENT_USER, subkey.as_ptr());
         }
         let icon_str = exe_path.to_string_lossy().to_string();
         let loc_str = install_dir.to_string_lossy().to_string();
@@ -383,6 +408,7 @@ fn register_uninstaller(install_dir: &Path, exe_path: &Path, uninstaller_path: &
 fn unregister_uninstaller() {
     let subkey = to_wide_null("Software\\Microsoft\\Windows\\CurrentVersion\\Uninstall\\CoreFlow");
     unsafe {
+        let _ = RegDeleteKeyW(HKEY_LOCAL_MACHINE, subkey.as_ptr());
         let _ = RegDeleteKeyW(HKEY_CURRENT_USER, subkey.as_ptr());
     }
 }
@@ -1819,8 +1845,9 @@ pub fn main() {
     }
 
     // C:\Program Files\CoreFlow 설치/제거를 위해 관리자 권한이 아닌 경우 UAC 권한 상승 요청
+    // (단, 무인 설치/제거 --silent 모드에서는 UAC 팝업 대기로 인한 Winget 자동 검증 실패를 방지하기 위해 runas를 띄우지 않음)
     unsafe {
-        if IsUserAnAdmin() == 0 && !already_elevated {
+        if IsUserAnAdmin() == 0 && !already_elevated && !silent_mode {
             if let Some(ref exe) = self_exe_opt {
                 let op_w = to_wide_null("runas");
                 let exe_w = to_wide_null(&exe.to_string_lossy());
@@ -1933,8 +1960,16 @@ pub fn main() {
 
     // Winget / 무인 설치 모드 (--silent 또는 /S): GUI 창 없이 설치 완료 후 즉시 종료 (exit 0)
     if silent_mode {
-        let target_dir = custom_dir_arg
-            .unwrap_or_else(|| default_install_dir().to_string_lossy().to_string());
+        let is_admin = unsafe { IsUserAnAdmin() != 0 };
+        let target_dir = custom_dir_arg.unwrap_or_else(|| {
+            if is_admin {
+                default_install_dir().to_string_lossy().to_string()
+            } else {
+                env::var("LOCALAPPDATA")
+                    .map(|base| PathBuf::from(base).join("CoreFlow").to_string_lossy().to_string())
+                    .unwrap_or_else(|_| default_install_dir().to_string_lossy().to_string())
+            }
+        });
         let (ok, _, _) = perform_install(
             &target_dir,
             true,  // 바탕화면 바로가기 생성
