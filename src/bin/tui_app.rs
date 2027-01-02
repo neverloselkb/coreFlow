@@ -3500,6 +3500,275 @@ fn fw_unblock_rule_action(rule_name: &str) -> Result<bool, String> {
     Ok(used_uac)
 }
 
+#[derive(Clone)]
+struct NetSecWhitelistEntry {
+    key: String,
+    label: String,
+    exe_path: String,
+    created_ts: u64,
+}
+
+fn netsec_whitelist_tsv_path() -> std::path::PathBuf {
+    persistent_config_dir().join("coreflow_netsec_whitelist.tsv")
+}
+
+fn load_netsec_whitelist_from_disk() -> Vec<NetSecWhitelistEntry> {
+    let path = netsec_whitelist_tsv_path();
+    let Ok(text) = std::fs::read_to_string(&path) else {
+        return Vec::new();
+    };
+    let mut out = Vec::new();
+    for line in text.lines() {
+        let cols: Vec<&str> = line.split('\t').collect();
+        if cols.len() < 4 {
+            continue;
+        }
+        let created_ts = cols[3].parse::<u64>().unwrap_or(0);
+        if cols[0].is_empty() {
+            continue;
+        }
+        out.push(NetSecWhitelistEntry {
+            key: cols[0].to_string(),
+            label: cols[1].to_string(),
+            exe_path: cols[2].to_string(),
+            created_ts,
+        });
+    }
+    out
+}
+
+fn save_netsec_whitelist_to_disk(items: &[NetSecWhitelistEntry]) {
+    let path = netsec_whitelist_tsv_path();
+    let mut buf = String::with_capacity(items.len() * 96);
+    for w in items {
+        buf.push_str(&format!(
+            "{}\t{}\t{}\t{}\n",
+            sanitize_tsv_cell(&w.key),
+            sanitize_tsv_cell(&w.label),
+            sanitize_tsv_cell(&w.exe_path),
+            w.created_ts
+        ));
+    }
+    let _ = std::fs::write(&path, buf);
+}
+
+fn get_netsec_whitelist_store() -> &'static Mutex<Vec<NetSecWhitelistEntry>> {
+    static WL_STORE: OnceLock<Mutex<Vec<NetSecWhitelistEntry>>> = OnceLock::new();
+    WL_STORE.get_or_init(|| Mutex::new(load_netsec_whitelist_from_disk()))
+}
+
+fn is_netsec_whitelisted(proc_name: &str, exe_path: &str) -> bool {
+    let name_l = proc_name.trim().to_ascii_lowercase();
+    let path_l = exe_path.trim().to_ascii_lowercase();
+    if let Ok(g) = get_netsec_whitelist_store().lock() {
+        for w in g.iter() {
+            if !path_l.is_empty() && w.key == path_l {
+                return true;
+            }
+            if !name_l.is_empty() && (w.key == name_l || w.label.eq_ignore_ascii_case(&name_l)) {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+fn get_netsec_event_by_id(event_id: u64) -> Option<NetSecEvent> {
+    get_netsec_event_store()
+        .lock()
+        .ok()
+        .and_then(|g| g.events.iter().find(|e| e.id == event_id).cloned())
+}
+
+fn netsec_whitelist_add_by_event_id(event_id: u64) -> Result<String, String> {
+    let ev = get_netsec_event_by_id(event_id)
+        .ok_or_else(|| "해당 보안 이벤트를 찾을 수 없습니다.".to_string())?;
+    let clean_path = ev.exe_path.trim().to_string();
+    let clean_name = ev.proc_name.trim().to_string();
+    if clean_path.is_empty() && (clean_name.is_empty() || clean_name == "Network TX" || clean_name == "ThreatDB") {
+        return Err("예외 등록할 수 있는 프로그램 정보가 없는 이벤트입니다.".to_string());
+    }
+    let key = if !clean_path.is_empty() {
+        clean_path.to_ascii_lowercase()
+    } else {
+        clean_name.to_ascii_lowercase()
+    };
+    let label = if !clean_name.is_empty() {
+        clean_name.clone()
+    } else {
+        std::path::Path::new(&clean_path)
+            .file_name()
+            .map(|s| s.to_string_lossy().into_owned())
+            .unwrap_or_else(|| key.clone())
+    };
+    if let Ok(mut g) = get_netsec_whitelist_store().lock() {
+        if !g.iter().any(|w| w.key == key) {
+            g.push(NetSecWhitelistEntry {
+                key: key.clone(),
+                label: label.clone(),
+                exe_path: clean_path.clone(),
+                created_ts: now_secs(),
+            });
+            save_netsec_whitelist_to_disk(&g);
+        }
+    }
+    push_netsec_event(
+        "whitelist_add",
+        "info",
+        "보안 예외 허용 등록",
+        &format!("'{}' 프로그램의 향후 경고/업로드 알림을 예외 허용했습니다.", label),
+        &label,
+        ev.pid,
+        "예외 허용",
+        &clean_path,
+        false,
+    );
+    Ok(label)
+}
+
+fn netsec_whitelist_remove_action(key: &str) -> Result<String, String> {
+    let target = key.trim().to_ascii_lowercase();
+    if target.is_empty() {
+        return Err("삭제할 예외 항목 키가 비어 있습니다.".to_string());
+    }
+    let removed_label = if let Ok(mut g) = get_netsec_whitelist_store().lock() {
+        let lbl = g
+            .iter()
+            .find(|w| w.key == target)
+            .map(|w| w.label.clone())
+            .ok_or_else(|| "해당 예외 항목을 찾을 수 없습니다.".to_string())?;
+        g.retain(|w| w.key != target);
+        save_netsec_whitelist_to_disk(&g);
+        lbl
+    } else {
+        return Err("예외 목록 잠금 실패".to_string());
+    };
+    push_netsec_event(
+        "whitelist_del",
+        "info",
+        "보안 예외 허용 해제",
+        &format!("'{}' 프로그램의 예외 허용을 해제했습니다.", removed_label),
+        &removed_label,
+        0,
+        "예외 해제",
+        "",
+        false,
+    );
+    Ok(removed_label)
+}
+
+fn fw_block_event_app_by_id(event_id: u64) -> Result<(String, String, bool), String> {
+    let ev = get_netsec_event_by_id(event_id)
+        .ok_or_else(|| "해당 보안 이벤트를 찾을 수 없습니다.".to_string())?;
+    let exe_path = if !ev.exe_path.trim().is_empty() {
+        ev.exe_path.trim().to_string()
+    } else if ev.pid > 4 {
+        get_exe_path_for_pid(ev.pid)
+            .ok_or_else(|| "프로세스 실행 파일 경로를 확인할 수 없습니다.".to_string())?
+    } else {
+        return Err("방화벽으로 차단할 실행 파일 경로가 없는 이벤트입니다.".to_string());
+    };
+    let clean_path = exe_path.strip_prefix(r"\\?\").unwrap_or(&exe_path).to_string();
+    if clean_path.contains('"') || clean_path.chars().any(|c| c.is_control()) {
+        return Err("실행 파일 경로에 허용되지 않는 문자가 포함되어 있습니다.".to_string());
+    }
+    let file_name = std::path::Path::new(&clean_path)
+        .file_name()
+        .map(|s| s.to_string_lossy().into_owned())
+        .unwrap_or_else(|| ev.proc_name.clone());
+    let name_l = file_name.to_ascii_lowercase();
+    if matches!(
+        name_l.as_str(),
+        "svchost.exe"
+            | "lsass.exe"
+            | "csrss.exe"
+            | "wininit.exe"
+            | "services.exe"
+            | "explorer.exe"
+            | "dwm.exe"
+            | "smss.exe"
+            | "system"
+            | "coreflow.exe"
+    ) {
+        return Err(format!("핵심 시스템/CoreFlow 프로세스({})는 차단할 수 없습니다.", file_name));
+    }
+    let safe_tag: String = file_name
+        .chars()
+        .filter(|c| c.is_ascii_alphanumeric() || *c == '_' || *c == '-')
+        .take(24)
+        .collect();
+    let short_hash = &sha256_hex(clean_path.to_ascii_lowercase().as_bytes())[..8];
+    let rule_name = format!("CoreFlow_Block_App_{}_{}", safe_tag, short_hash);
+    let args = format!(
+        "advfirewall firewall add rule name=\"{}\" dir=out action=block program=\"{}\"",
+        rule_name, clean_path
+    );
+    let used_uac = run_netsh_firewall_cmd(&args)?;
+    let to_save = if let Ok(mut rules) = get_fw_rule_store().lock() {
+        if !rules.iter().any(|r| r.rule_name == rule_name) {
+            rules.push(FwBlockRule {
+                rule_name: rule_name.clone(),
+                kind: "app".to_string(),
+                target: clean_path.clone(),
+                label: file_name.clone(),
+                created_ts: now_secs(),
+            });
+        }
+        Some(rules.clone())
+    } else {
+        None
+    };
+    if let Some(r) = to_save {
+        save_fw_rules_to_disk(&r);
+    }
+    push_netsec_event(
+        "fw_block",
+        "info",
+        "방화벽 앱 차단 적용",
+        &format!("이벤트 상세에서 {} 아웃바운드 통신 차단 규칙 추가", file_name),
+        &file_name,
+        ev.pid,
+        "ALL",
+        &clean_path,
+        false,
+    );
+    Ok((rule_name, file_name, used_uac))
+}
+
+fn open_event_location_by_id(event_id: u64) -> bool {
+    let Some(ev) = get_netsec_event_by_id(event_id) else {
+        return false;
+    };
+    let exe_path = if !ev.exe_path.trim().is_empty() {
+        ev.exe_path.trim().to_string()
+    } else if ev.pid > 4 {
+        match get_exe_path_for_pid(ev.pid) {
+            Some(p) => p,
+            None => return false,
+        }
+    } else {
+        return false;
+    };
+    let clean_path = exe_path.strip_prefix(r"\\?\").unwrap_or(&exe_path);
+    if !std::path::Path::new(clean_path).is_file()
+        || clean_path.contains('"')
+        || clean_path.chars().any(|c| c.is_control())
+    {
+        return false;
+    }
+    #[cfg(target_os = "windows")]
+    {
+        Command::new("explorer.exe")
+            .raw_arg(format!("/select,\"{}\"", clean_path))
+            .spawn()
+            .is_ok()
+    }
+    #[cfg(not(target_os = "windows"))]
+    {
+        false
+    }
+}
+
 fn build_netsec_events_and_rules_json() -> String {
     let (unread, events) = if let Ok(g) = get_netsec_event_store().lock() {
         (g.unread_alerts, g.events.clone())
@@ -3511,8 +3780,13 @@ fn build_netsec_events_and_rules_json() -> String {
     } else {
         Vec::new()
     };
+    let whitelist = if let Ok(g) = get_netsec_whitelist_store().lock() {
+        g.clone()
+    } else {
+        Vec::new()
+    };
 
-    let mut out = String::with_capacity(2048 + events.len() * 192 + rules.len() * 128);
+    let mut out = String::with_capacity(2048 + events.len() * 192 + rules.len() * 128 + whitelist.len() * 128);
     out.push_str(&format!(r#"{{"ok":true,"unread":{},"rules":["#, unread));
     for (idx, r) in rules.iter().rev().enumerate() {
         if idx > 0 {
@@ -3525,6 +3799,19 @@ fn build_netsec_events_and_rules_json() -> String {
             json_escape(&r.target),
             json_escape(&r.label),
             r.created_ts
+        ));
+    }
+    out.push_str(r#"],"whitelist":["#);
+    for (idx, w) in whitelist.iter().rev().enumerate() {
+        if idx > 0 {
+            out.push(',');
+        }
+        out.push_str(&format!(
+            r#"{{"key":"{}","label":"{}","exe_path":"{}","created_ts":{}}}"#,
+            json_escape(&w.key),
+            json_escape(&w.label),
+            json_escape(&w.exe_path),
+            w.created_ts
         ));
     }
     out.push_str(r#"],"events":["#);
@@ -3548,6 +3835,93 @@ fn build_netsec_events_and_rules_json() -> String {
     }
     out.push_str("]}");
     out
+}
+
+#[cfg(target_os = "windows")]
+fn snapshot_upload_spike_suspects() -> Vec<(u32, String, String, usize, String)> {
+    const AF_INET: u32 = 2;
+    const TCP_TABLE_OWNER_PID_ALL: u32 = 5;
+    const MIB_TCP_STATE_ESTAB: u32 = 5;
+
+    let mut tcp_size: u32 = 0;
+    unsafe {
+        GetExtendedTcpTable(std::ptr::null_mut(), &mut tcp_size, 0, AF_INET, TCP_TABLE_OWNER_PID_ALL, 0);
+    }
+    if tcp_size == 0 {
+        return Vec::new();
+    }
+    let mut buf = vec![0u8; tcp_size as usize];
+    let ret = unsafe {
+        GetExtendedTcpTable(buf.as_mut_ptr() as *mut _, &mut tcp_size, 0, AF_INET, TCP_TABLE_OWNER_PID_ALL, 0)
+    };
+    if ret != 0 || buf.len() < 4 {
+        return Vec::new();
+    }
+
+    let count = u32::from_ne_bytes([buf[0], buf[1], buf[2], buf[3]]) as usize;
+    let mut pid_conns: HashMap<u32, (usize, String)> = HashMap::new();
+    let self_pid = std::process::id();
+    for i in 0..count {
+        let base = 4 + i * 24;
+        if base + 24 > buf.len() {
+            break;
+        }
+        let state = u32::from_ne_bytes([buf[base], buf[base + 1], buf[base + 2], buf[base + 3]]);
+        if state != MIB_TCP_STATE_ESTAB {
+            continue;
+        }
+        let remote_ip = std::net::Ipv4Addr::from([buf[base + 12], buf[base + 13], buf[base + 14], buf[base + 15]]);
+        if !is_public_ipv4(remote_ip) {
+            continue;
+        }
+        let remote_port = u16::from_be(u16::from_ne_bytes([buf[base + 16], buf[base + 17]]));
+        let pid = u32::from_ne_bytes([buf[base + 20], buf[base + 21], buf[base + 22], buf[base + 23]]);
+        if pid <= 4 || pid == self_pid {
+            continue;
+        }
+        let entry = pid_conns
+            .entry(pid)
+            .or_insert_with(|| (0, format!("{}:{}", remote_ip, remote_port)));
+        entry.0 += 1;
+    }
+
+    if pid_conns.is_empty() {
+        return Vec::new();
+    }
+
+    let pid_vec: Vec<sysinfo::Pid> = pid_conns.keys().map(|&p| sysinfo::Pid::from_u32(p)).collect();
+    let mut sys = System::new();
+    sys.refresh_processes_specifics(
+        sysinfo::ProcessesToUpdate::Some(&pid_vec),
+        false,
+        sysinfo::ProcessRefreshKind::nothing()
+            .with_exe(sysinfo::UpdateKind::OnlyIfNotSet)
+            .with_disk_usage(),
+    );
+
+    let mut ranked: Vec<(u64, u32, String, String, usize, String)> = Vec::new();
+    for (pid, (conn_cnt, sample_remote)) in pid_conns {
+        let Some(p) = sys.process(sysinfo::Pid::from_u32(pid)) else {
+            continue;
+        };
+        let pname = p.name().to_string_lossy().into_owned();
+        let pexe = p.exe().map(|e| e.to_string_lossy().into_owned()).unwrap_or_default();
+        let read_b = p.disk_usage().read_bytes;
+        // 디스크 읽기량 + 외부 연결 수 가중치로 대량 업로드 추정 프로세스 우선 정렬
+        let score = (read_b / 4096).saturating_add((conn_cnt as u64) * 50);
+        ranked.push((score, pid, pname, pexe, conn_cnt, sample_remote));
+    }
+    ranked.sort_by(|a, b| b.0.cmp(&a.0));
+    ranked
+        .into_iter()
+        .take(5)
+        .map(|(_, pid, pname, pexe, cnt, rem)| (pid, pname, pexe, cnt, rem))
+        .collect()
+}
+
+#[cfg(not(target_os = "windows"))]
+fn snapshot_upload_spike_suspects() -> Vec<(u32, String, String, usize, String)> {
+    Vec::new()
 }
 
 /// 백그라운드 비정상 대량 업로드(데이터 유출 의심) 감지 (연속 5초간 >= 8.0 MB/s, 5분 쿨다운)
@@ -3593,21 +3967,60 @@ fn check_netsec_upload_spike(net_tx_mb_s: f64) {
     };
 
     if let Some(peak) = triggered_peak {
-        push_netsec_event(
-            "upload_spike",
-            "warn",
-            "비정상 대량 업로드 감지",
-            &format!(
-                "5초 이상 지속적인 고속 업로드 발생 (최고 {:.1} MB/s · {:.0} Mbps) — 외부 연결 프로세스를 점검하세요",
-                peak,
-                peak * 8.0
-            ),
-            "Network TX",
-            0,
-            &format!("{:.1} MB/s", peak),
-            "",
-            true,
-        );
+        // 330ms 고속 수집 루프를 지연시키지 않도록 별도 일회성 스레드에서 발생 시점 활성 외부 프로세스 스냅샷 수집
+        thread::spawn(move || {
+            let suspects = snapshot_upload_spike_suspects();
+            // 1순위 추정 프로세스가 예외 허용 목록에 있으면 경고 생략
+            if let Some((_, top_name, top_exe, _, _)) = suspects.first() {
+                if is_netsec_whitelisted(top_name, top_exe) {
+                    return;
+                }
+            }
+            let (proc_name, pid, exe_path, remote, detail) =
+                if let Some((spid, sname, sexe, _cnt, srem)) = suspects.first() {
+                    let list_str = suspects
+                        .iter()
+                        .map(|(p, n, _, c, r)| format!("{} (PID {}, {}연결, {})", n, p, c, r))
+                        .collect::<Vec<_>>()
+                        .join(" · ");
+                    (
+                        sname.clone(),
+                        *spid,
+                        sexe.clone(),
+                        format!("{} ({:.1} MB/s)", srem, peak),
+                        format!(
+                            "최고 {:.1} MB/s ({:.0} Mbps) 5초 이상 지속 | 당시 외부 통신 프로세스: {}",
+                            peak,
+                            peak * 8.0,
+                            list_str
+                        ),
+                    )
+                } else {
+                    (
+                        "Network TX".to_string(),
+                        0,
+                        String::new(),
+                        format!("{:.1} MB/s", peak),
+                        format!(
+                            "5초 이상 지속적인 고속 업로드 발생 (최고 {:.1} MB/s · {:.0} Mbps) — 당시 외부 TCP 연결 미확인(UDP/로컬 전송 가능)",
+                            peak,
+                            peak * 8.0
+                        ),
+                    )
+                };
+
+            push_netsec_event(
+                "upload_spike",
+                "warn",
+                "비정상 대량 업로드 감지",
+                &detail,
+                &proc_name,
+                pid,
+                &remote,
+                &exe_path,
+                true,
+            );
+        });
     }
 }
 
@@ -3751,6 +4164,9 @@ fn spawn_netsec_watcher() {
                                 "ESTABLISHED",
                             );
                             let remote_full = format!("{}:{}", ip_str, remote_port);
+                            if is_netsec_whitelisted(&pname, &pexe) {
+                                continue;
+                            }
                             if risk == "high" {
                                 push_netsec_event(
                                     "high_risk",
@@ -8230,6 +8646,67 @@ fn handle_client(
             resp_json
         );
         let _ = stream.write_all(resp.as_bytes());
+    } else if first_line.starts_with("POST /api/netsec_whitelist_add") {
+        let resp_json = if let Some(ev_id) = parse_query_str(&first_line, "id").and_then(|s| s.parse::<u64>().ok()) {
+            match netsec_whitelist_add_by_event_id(ev_id) {
+                Ok(label) => format!(r#"{{"ok":true,"label":"{}"}}"#, json_escape(&label)),
+                Err(e) => format!(r#"{{"ok":false,"error":"{}"}}"#, json_escape(&e)),
+            }
+        } else {
+            r#"{"ok":false,"error":"잘못된 이벤트 ID입니다."}"#.to_string()
+        };
+        let resp = format!(
+            "HTTP/1.1 200 OK\r\nContent-Type: application/json; charset=utf-8\r\nX-Content-Type-Options: nosniff\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+            resp_json.len(),
+            resp_json
+        );
+        let _ = stream.write_all(resp.as_bytes());
+    } else if first_line.starts_with("POST /api/netsec_whitelist_del") {
+        let key_q = parse_query_str(&first_line, "key")
+            .map(|v| url_decode(&v))
+            .unwrap_or_default();
+        let resp_json = match netsec_whitelist_remove_action(&key_q) {
+            Ok(label) => format!(r#"{{"ok":true,"label":"{}"}}"#, json_escape(&label)),
+            Err(e) => format!(r#"{{"ok":false,"error":"{}"}}"#, json_escape(&e)),
+        };
+        let resp = format!(
+            "HTTP/1.1 200 OK\r\nContent-Type: application/json; charset=utf-8\r\nX-Content-Type-Options: nosniff\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+            resp_json.len(),
+            resp_json
+        );
+        let _ = stream.write_all(resp.as_bytes());
+    } else if first_line.starts_with("POST /api/fw_block_event_app") {
+        let resp_json = if let Some(ev_id) = parse_query_str(&first_line, "id").and_then(|s| s.parse::<u64>().ok()) {
+            match fw_block_event_app_by_id(ev_id) {
+                Ok((rule_name, label, used_uac)) => format!(
+                    r#"{{"ok":true,"rule_name":"{}","label":"{}","uac":{}}}"#,
+                    json_escape(&rule_name),
+                    json_escape(&label),
+                    used_uac
+                ),
+                Err(e) => format!(r#"{{"ok":false,"error":"{}"}}"#, json_escape(&e)),
+            }
+        } else {
+            r#"{"ok":false,"error":"잘못된 이벤트 ID입니다."}"#.to_string()
+        };
+        let resp = format!(
+            "HTTP/1.1 200 OK\r\nContent-Type: application/json; charset=utf-8\r\nX-Content-Type-Options: nosniff\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+            resp_json.len(),
+            resp_json
+        );
+        let _ = stream.write_all(resp.as_bytes());
+    } else if first_line.starts_with("POST /api/open_event_location") {
+        let ok = parse_query_str(&first_line, "id")
+            .and_then(|s| s.parse::<u64>().ok())
+            .map(open_event_location_by_id)
+            .unwrap_or(false);
+        let body = if ok { r#"{"ok":true}"# } else { r#"{"ok":false}"# };
+        let resp = format!(
+            "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nX-Content-Type-Options: nosniff\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+            body.len(),
+            body
+        );
+        let _ = stream.write_all(resp.as_bytes());
     } else if first_line.starts_with("GET /api/netsec_events") {
         let resp_json = build_netsec_events_and_rules_json();
         let resp = format!(
@@ -12524,31 +13001,51 @@ const INDEX_HTML: &str = r#"<!DOCTYPE html>
           </div>
         </div>
 
-        <!-- 하단 뷰 B: 2단계 연결 이력 타임라인 & Windows 방화벽 차단 규칙 관리 -->
-        <div class="grid-main hidden" id="nd-panel-events" style="grid-template-columns: minmax(0, 0.9fr) minmax(0, 1.35fr);">
-          <!-- 좌측: CoreFlow 방화벽 차단 규칙 목록 -->
-          <div class="card" style="min-height: 0; height: 100%;">
-            <div class="card-header">
-              <div class="card-title">Windows 방화벽 차단 규칙</div>
-              <span class="badge" id="ns-fw-count-badge">0개 차단 중</span>
+        <!-- 하단 뷰 B: 2단계 연결 이력 타임라인 & Windows 방화벽 차단 규칙 / 예외 허용 관리 -->
+        <div class="grid-main hidden" id="nd-panel-events" style="grid-template-columns: minmax(0, 0.92fr) minmax(0, 1.45fr);">
+          <!-- 좌측: 상단 방화벽 차단 규칙 + 하단 보안 예외 허용 목록 -->
+          <div style="display:flex; flex-direction:column; gap:12px; min-height:0; height:100%;">
+            <div class="card" style="flex: 1 1 0; min-height: 0;">
+              <div class="card-header">
+                <div class="card-title">Windows 방화벽 차단 규칙</div>
+                <span class="badge" id="ns-fw-count-badge">0개 차단 중</span>
+              </div>
+              <div class="table-wrap" style="flex: 1 1 0; min-height: 0;">
+                <table>
+                  <thead>
+                    <tr>
+                      <th style="cursor:default; width: 48px;">구분</th>
+                      <th style="cursor:default;">차단 대상</th>
+                      <th style="cursor:default; width: 84px;">시각</th>
+                      <th style="cursor:default; width: 72px;">관리</th>
+                    </tr>
+                  </thead>
+                  <tbody id="ns-fw-rules-tbody">
+                    <tr><td colspan="4" style="text-align:center; padding: 18px; color: var(--text-muted);">차단된 방화벽 규칙이 없습니다.</td></tr>
+                  </tbody>
+                </table>
+              </div>
             </div>
-            <div style="font-size: 12px; color: var(--text-muted); line-height: 1.45;">
-              네트워크 보안 모니터에서 <strong>IP 차단</strong> 또는 <strong>앱 차단</strong>을 누르면 Windows 방화벽 아웃바운드 차단 규칙이 즉시 등록되며, 여기서 원클릭으로 해제할 수 있습니다.
-            </div>
-            <div class="table-wrap" style="flex: 1 1 0; min-height: 0;">
-              <table>
-                <thead>
-                  <tr>
-                    <th style="cursor:default; width: 58px;">구분</th>
-                    <th style="cursor:default;">차단 대상</th>
-                    <th style="cursor:default; width: 92px;">등록 시각</th>
-                    <th style="cursor:default; width: 78px;">관리</th>
-                  </tr>
-                </thead>
-                <tbody id="ns-fw-rules-tbody">
-                  <tr><td colspan="4" style="text-align:center; padding: 24px; color: var(--text-muted);">차단된 방화벽 규칙이 없습니다.</td></tr>
-                </tbody>
-              </table>
+
+            <div class="card" style="flex: 0.9 1 0; min-height: 0;">
+              <div class="card-header">
+                <div class="card-title">보안 알림 예외 허용 목록</div>
+                <span class="badge" id="ns-wl-count-badge">0개 예외</span>
+              </div>
+              <div class="table-wrap" style="flex: 1 1 0; min-height: 0;">
+                <table>
+                  <thead>
+                    <tr>
+                      <th style="cursor:default;">허용된 프로그램</th>
+                      <th style="cursor:default; width: 84px;">등록 시각</th>
+                      <th style="cursor:default; width: 72px;">관리</th>
+                    </tr>
+                  </thead>
+                  <tbody id="ns-wl-tbody">
+                    <tr><td colspan="3" style="text-align:center; padding: 18px; color: var(--text-muted);">예외 허용된 프로그램이 없습니다. 이벤트 상세에서 '예외 허용'으로 등록할 수 있습니다.</td></tr>
+                  </tbody>
+                </table>
+              </div>
             </div>
           </div>
 
@@ -12565,20 +13062,21 @@ const INDEX_HTML: &str = r#"<!DOCTYPE html>
               <button class="ns-filter-btn active" id="nsev-flt-all" onclick="setNetSecEventFilter('all')">전체</button>
               <button class="ns-filter-btn" id="nsev-flt-alert" onclick="setNetSecEventFilter('alert')">위험 · 경고</button>
               <button class="ns-filter-btn" id="nsev-flt-conn" onclick="setNetSecEventFilter('conn')">신규 접속</button>
-              <button class="ns-filter-btn" id="nsev-flt-fw" onclick="setNetSecEventFilter('fw')">방화벽 조치</button>
+              <button class="ns-filter-btn" id="nsev-flt-fw" onclick="setNetSecEventFilter('fw')">방화벽 · 예외</button>
             </div>
             <div class="table-wrap" style="flex: 1 1 0; min-height: 0;">
               <table>
                 <thead>
                   <tr>
-                    <th style="cursor:default; width: 96px;">시각</th>
-                    <th style="cursor:default; width: 72px;">등급</th>
-                    <th style="cursor:default;">이벤트 내용</th>
-                    <th style="cursor:default; width: 155px;">대상 · 원격</th>
+                    <th style="cursor:default; width: 92px;">시각</th>
+                    <th style="cursor:default; width: 64px;">등급</th>
+                    <th style="cursor:default;">이벤트 내용 (클릭하여 상세 · 차단/예외)</th>
+                    <th style="cursor:default; width: 145px;">대상 · 원격</th>
+                    <th style="cursor:default; width: 78px;">판단</th>
                   </tr>
                 </thead>
                 <tbody id="ns-events-tbody">
-                  <tr><td colspan="4" style="text-align:center; padding: 24px; color: var(--text-muted);">기록된 보안 이벤트가 아직 없습니다. 신규 미서명 접속이나 업로드 급증이 감지되면 자동 기록됩니다.</td></tr>
+                  <tr><td colspan="5" style="text-align:center; padding: 24px; color: var(--text-muted);">기록된 보안 이벤트가 아직 없습니다. 신규 미서명 접속이나 업로드 급증이 감지되면 자동 기록됩니다.</td></tr>
                 </tbody>
               </table>
             </div>
@@ -13123,6 +13621,51 @@ const INDEX_HTML: &str = r#"<!DOCTYPE html>
         <button class="btn secondary" onclick="openFileLocationByPid(netSecModalState.pid)" style="font-size:12px;">파일 폴더 열기</button>
         <button class="btn secondary" onclick="openVtUploadPage()" style="font-size:12px;">VT 직접 업로드 열기</button>
         <button class="btn" onclick="openVtHashReport()" style="font-size:12px;">VT 해시 조회 열기</button>
+      </div>
+    </div>
+  </div>
+
+  <!-- 네트워크 보안: 이벤트 상세 분석 및 차단/예외 판단 모달 -->
+  <div id="netsec-event-modal" class="hidden" onclick="if(event.target===this) closeNetSecEventModal()" style="position:fixed; inset:0; z-index:2210; background:rgba(0,0,0,0.65); backdrop-filter:blur(4px); display:flex; align-items:center; justify-content:center; padding:20px;">
+    <div class="card" style="width:100%; max-width:620px; padding:20px 22px; gap:14px; box-shadow:0 20px 50px rgba(0,0,0,0.55);">
+      <div style="display:flex; align-items:center; justify-content:space-between; gap:12px;">
+        <div style="display:flex; align-items:center; gap:8px; min-width:0;">
+          <span class="ns-pill ns-pill-warn" id="nsev-modal-sev">경고</span>
+          <span style="font-size:16px; font-weight:800; color:var(--text-normal); overflow:hidden; text-overflow:ellipsis; white-space:nowrap;" id="nsev-modal-title">보안 이벤트 상세</span>
+        </div>
+        <button class="btn ghost" onclick="closeNetSecEventModal()" style="padding:4px 10px;">닫기</button>
+      </div>
+
+      <div style="display:grid; grid-template-columns: 110px minmax(0,1fr); gap:8px 12px; font-size:12px; color:var(--text-secondary); background:var(--bg-secondary); border:1px solid var(--border); border-radius:10px; padding:12px 14px;">
+        <strong style="color:var(--text-muted);">발생 시각</strong>
+        <span id="nsev-modal-time" style="color:var(--text-normal); font-variant-numeric:tabular-nums;">-</span>
+        <strong style="color:var(--text-muted);">추정 프로그램</strong>
+        <span id="nsev-modal-proc" style="color:var(--text-normal); font-weight:700;">-</span>
+        <strong style="color:var(--text-muted);">실행 파일 경로</strong>
+        <span id="nsev-modal-path" style="word-break:break-all; color:var(--text-secondary);">-</span>
+        <strong style="color:var(--text-muted);">원격 / 트래픽</strong>
+        <span id="nsev-modal-remote" style="color:var(--text-normal); font-variant-numeric:tabular-nums;">-</span>
+      </div>
+
+      <div style="padding:11px 13px; border-radius:8px; background:rgba(255,255,255,0.03); border:1px solid var(--border); font-size:12px; color:var(--text-normal); line-height:1.55; word-break:break-word;" id="nsev-modal-detail">
+        -
+      </div>
+
+      <div style="font-size:11px; color:var(--text-muted); line-height:1.45;">
+        • <strong>예외 허용</strong>: 신뢰하는 프로그램(예: OneDrive, Steam, 브라우저 업로드 등)이라면 예외로 등록해 향후 동일 경고 알림을 끕니다.<br>
+        • <strong>방화벽 앱 차단</strong>: 낯설거나 의심스러운 프로그램이라면 Windows 방화벽 아웃바운드 규칙으로 즉시 차단합니다.
+      </div>
+
+      <div style="display:flex; align-items:center; justify-content:space-between; gap:8px; flex-wrap:wrap; padding-top:4px; border-top:1px solid var(--border);">
+        <div style="display:flex; align-items:center; gap:6px; flex-wrap:wrap;">
+          <button class="btn secondary" id="nsev-btn-folder" onclick="openNetSecEventFolder()" style="font-size:12px;">파일 폴더 열기</button>
+          <button class="btn secondary" id="nsev-btn-live" onclick="inspectEventInLiveMonitor()" style="font-size:12px;">실시간 연결 보기</button>
+        </div>
+        <div style="display:flex; align-items:center; gap:6px; flex-wrap:wrap;">
+          <button class="btn secondary" id="nsev-btn-wl" onclick="whitelistCurrentNetSecEvent()" style="font-size:12px; border-color:rgba(0,200,117,0.45); color:var(--green);">이 프로그램 예외 허용</button>
+          <button class="btn" id="nsev-btn-block-ip" onclick="blockCurrentNetSecEventIp()" style="font-size:12px; background:var(--orange); border-color:var(--orange);">원격 IP 차단</button>
+          <button class="btn" id="nsev-btn-block-app" onclick="blockCurrentNetSecEventApp()" style="font-size:12px; background:var(--red); border-color:var(--red);">방화벽 앱 차단</button>
+        </div>
       </div>
     </div>
   </div>
@@ -15277,6 +15820,7 @@ const INDEX_HTML: &str = r#"<!DOCTYPE html>
   function renderNetSecEventsAndRules() {
     if (!lastNetSecEventsData) return;
     const rules = lastNetSecEventsData.rules || [];
+    const whitelist = lastNetSecEventsData.whitelist || [];
     const events = lastNetSecEventsData.events || [];
 
     const fwBadge = document.getElementById('ns-fw-count-badge');
@@ -15285,7 +15829,7 @@ const INDEX_HTML: &str = r#"<!DOCTYPE html>
     const fwTbody = document.getElementById('ns-fw-rules-tbody');
     if (fwTbody) {
       if (rules.length === 0) {
-        fwTbody.innerHTML = `<tr><td colspan="4" style="text-align:center; padding: 24px; color: var(--text-muted);">차단된 방화벽 규칙이 없습니다.</td></tr>`;
+        fwTbody.innerHTML = `<tr><td colspan="4" style="text-align:center; padding: 18px; color: var(--text-muted);">차단된 방화벽 규칙이 없습니다.</td></tr>`;
       } else {
         fwTbody.innerHTML = rules.map(r => {
           const kindPill = r.kind === 'ip'
@@ -15300,11 +15844,33 @@ const INDEX_HTML: &str = r#"<!DOCTYPE html>
               </td>
               <td style="font-size:11px; color:var(--text-muted); font-variant-numeric:tabular-nums;">${formatShortTs(r.created_ts)}</td>
               <td>
-                <button class="ns-act-btn" onclick="unblockFirewallRule('${escapeJsStr(r.rule_name)}', '${escapeJsStr(r.label)}')">차단 해제</button>
+                <button class="ns-act-btn" onclick="unblockFirewallRule('${escapeJsStr(r.rule_name)}', '${escapeJsStr(r.label)}')">해제</button>
               </td>
             </tr>
           `;
         }).join('');
+      }
+    }
+
+    const wlBadge = document.getElementById('ns-wl-count-badge');
+    if (wlBadge) wlBadge.textContent = `${fmtNum(whitelist.length)}개 예외`;
+    const wlTbody = document.getElementById('ns-wl-tbody');
+    if (wlTbody) {
+      if (whitelist.length === 0) {
+        wlTbody.innerHTML = `<tr><td colspan="3" style="text-align:center; padding: 18px; color: var(--text-muted);">예외 허용된 프로그램이 없습니다. 이벤트 상세에서 등록할 수 있습니다.</td></tr>`;
+      } else {
+        wlTbody.innerHTML = whitelist.map(w => `
+          <tr>
+            <td>
+              <div style="font-weight:700; font-size:12px; color:var(--green);">${escapeHtml(w.label)}</div>
+              ${w.exe_path ? `<span class="ns-path-sub" title="${escapeHtml(w.exe_path)}">${escapeHtml(w.exe_path)}</span>` : ''}
+            </td>
+            <td style="font-size:11px; color:var(--text-muted); font-variant-numeric:tabular-nums;">${formatShortTs(w.created_ts)}</td>
+            <td>
+              <button class="ns-act-btn" onclick="removeNetSecWhitelist('${escapeJsStr(w.key)}', '${escapeJsStr(w.label)}')">해제</button>
+            </td>
+          </tr>
+        `).join('');
       }
     }
 
@@ -15313,11 +15879,11 @@ const INDEX_HTML: &str = r#"<!DOCTYPE html>
       const filtered = events.filter(ev => {
         if (activeNetSecEventFilter === 'alert') return ev.severity === 'high' || ev.severity === 'warn';
         if (activeNetSecEventFilter === 'conn') return ev.kind === 'new_unsigned' || ev.kind === 'high_risk' || ev.kind === 'new_external';
-        if (activeNetSecEventFilter === 'fw') return ev.kind === 'fw_block' || ev.kind === 'fw_unblock';
+        if (activeNetSecEventFilter === 'fw') return ev.kind === 'fw_block' || ev.kind === 'fw_unblock' || ev.kind === 'whitelist_add' || ev.kind === 'whitelist_del';
         return true;
       });
       if (filtered.length === 0) {
-        evTbody.innerHTML = `<tr><td colspan="4" style="text-align:center; padding: 24px; color: var(--text-muted);">조건에 해당하는 보안 이벤트가 없습니다.</td></tr>`;
+        evTbody.innerHTML = `<tr><td colspan="5" style="text-align:center; padding: 24px; color: var(--text-muted);">조건에 해당하는 보안 이벤트가 없습니다.</td></tr>`;
       } else {
         evTbody.innerHTML = filtered.slice(0, 150).map(ev => {
           const rowCls = ev.severity === 'high' ? 'ns-row-high' : (ev.severity === 'warn' ? 'ns-row-warn' : '');
@@ -15328,7 +15894,7 @@ const INDEX_HTML: &str = r#"<!DOCTYPE html>
                 : `<span class="ns-pill ns-pill-muted">기록</span>`);
           const targetLine = [ev.proc_name, ev.remote].filter(Boolean).join(' → ');
           return `
-            <tr class="${rowCls}">
+            <tr class="${rowCls}" onclick="openNetSecEventModal(${ev.id})" style="cursor:pointer;" title="클릭하여 상세 내용 확인 및 차단/예외 판단">
               <td style="font-size:11px; color:var(--text-muted); font-variant-numeric:tabular-nums;">${formatShortTs(ev.ts)}</td>
               <td>${sevPill}</td>
               <td>
@@ -15337,13 +15903,168 @@ const INDEX_HTML: &str = r#"<!DOCTYPE html>
               </td>
               <td style="font-size:11px; color:var(--text-secondary); font-variant-numeric:tabular-nums;">
                 <div>${escapeHtml(targetLine || '-')}</div>
-                ${ev.exe_path ? `<span class="ns-path-sub" style="max-width:150px;" title="${escapeHtml(ev.exe_path)}">${escapeHtml(ev.exe_path)}</span>` : ''}
+                ${ev.exe_path ? `<span class="ns-path-sub" style="max-width:140px;" title="${escapeHtml(ev.exe_path)}">${escapeHtml(ev.exe_path)}</span>` : ''}
+              </td>
+              <td>
+                <button class="ns-act-btn" onclick="event.stopPropagation(); openNetSecEventModal(${ev.id})">상세·판단</button>
               </td>
             </tr>
           `;
         }).join('');
       }
     }
+  }
+
+  let selectedNetSecEvent = null;
+
+  function extractIpv4FromRemote(remoteStr) {
+    if (!remoteStr) return '';
+    const m = String(remoteStr).match(/\b(\d{1,3}(?:\.\d{1,3}){3})\b/);
+    return m ? m[1] : '';
+  }
+
+  function openNetSecEventModal(eventId) {
+    if (!lastNetSecEventsData || !Array.isArray(lastNetSecEventsData.events)) return;
+    const ev = lastNetSecEventsData.events.find(e => Number(e.id) === Number(eventId));
+    if (!ev) return;
+    selectedNetSecEvent = ev;
+
+    const sevEl = document.getElementById('nsev-modal-sev');
+    const titleEl = document.getElementById('nsev-modal-title');
+    const timeEl = document.getElementById('nsev-modal-time');
+    const procEl = document.getElementById('nsev-modal-proc');
+    const pathEl = document.getElementById('nsev-modal-path');
+    const remEl = document.getElementById('nsev-modal-remote');
+    const detEl = document.getElementById('nsev-modal-detail');
+
+    if (sevEl) {
+      if (ev.severity === 'high') {
+        sevEl.textContent = '위험';
+        sevEl.className = 'ns-pill ns-pill-high';
+      } else if (ev.severity === 'warn') {
+        sevEl.textContent = '경고';
+        sevEl.className = 'ns-pill ns-pill-warn';
+      } else {
+        sevEl.textContent = '기록';
+        sevEl.className = 'ns-pill ns-pill-muted';
+      }
+    }
+    if (titleEl) titleEl.textContent = ev.title || '보안 이벤트 상세';
+    if (timeEl) timeEl.textContent = formatShortTs(ev.ts);
+    const hasRealProc = !!(ev.proc_name && ev.proc_name !== 'Network TX' && ev.proc_name !== 'ThreatDB');
+    if (procEl) {
+      procEl.textContent = hasRealProc
+        ? `${ev.proc_name}${ev.pid ? ` (PID ${ev.pid})` : ''}`
+        : `${ev.proc_name || '미확인'} (이전 기록 또는 프로세스 미식별)`;
+    }
+    if (pathEl) pathEl.textContent = ev.exe_path || '(실행 파일 경로 정보 없음)';
+    if (remEl) remEl.textContent = ev.remote || '-';
+    if (detEl) detEl.textContent = ev.detail || '-';
+
+    const hasPathOrPid = !!(ev.exe_path || (ev.pid && ev.pid > 4));
+    const remoteIp = extractIpv4FromRemote(ev.remote);
+    const btnFolder = document.getElementById('nsev-btn-folder');
+    const btnWl = document.getElementById('nsev-btn-wl');
+    const btnBlockApp = document.getElementById('nsev-btn-block-app');
+    const btnBlockIp = document.getElementById('nsev-btn-block-ip');
+    if (btnFolder) btnFolder.classList.toggle('hidden', !hasPathOrPid);
+    if (btnWl) btnWl.classList.toggle('hidden', !hasRealProc && !ev.exe_path);
+    if (btnBlockApp) btnBlockApp.classList.toggle('hidden', !hasPathOrPid);
+    if (btnBlockIp) btnBlockIp.classList.toggle('hidden', !remoteIp);
+
+    const modal = document.getElementById('netsec-event-modal');
+    if (modal) modal.classList.remove('hidden');
+  }
+
+  function closeNetSecEventModal() {
+    const modal = document.getElementById('netsec-event-modal');
+    if (modal) modal.classList.add('hidden');
+  }
+
+  async function openNetSecEventFolder() {
+    if (!selectedNetSecEvent) return;
+    try {
+      const res = await apiFetch(`/api/open_event_location?id=${selectedNetSecEvent.id}`, { method: 'POST' });
+      const data = await res.json();
+      showToast(data && data.ok ? '탐색기에서 실행 파일 위치를 열었습니다.' : '실행 파일 위치를 열 수 없습니다.');
+    } catch (e) {
+      showToast('파일 위치 열기에 실패했습니다.');
+    }
+  }
+
+  function inspectEventInLiveMonitor() {
+    if (!selectedNetSecEvent) return;
+    const ev = selectedNetSecEvent;
+    closeNetSecEventModal();
+    switchNetDiskSubTab('security');
+    setNetSecFilter('external');
+    const searchEl = document.getElementById('ns-search-input');
+    if (searchEl) {
+      searchEl.value = (ev.proc_name && ev.proc_name !== 'Network TX' && ev.proc_name !== 'ThreatDB') ? ev.proc_name : '';
+      renderNetSecTable();
+    }
+  }
+
+  async function whitelistCurrentNetSecEvent() {
+    if (!selectedNetSecEvent) return;
+    const label = selectedNetSecEvent.proc_name || selectedNetSecEvent.exe_path;
+    if (!confirm(`'${label}' 프로그램을 보안 알림 예외 목록에 추가할까요?\n이후 이 프로그램의 고속 업로드나 접속 경고 알림이 표시되지 않습니다.`)) return;
+    try {
+      const res = await apiFetch(`/api/netsec_whitelist_add?id=${selectedNetSecEvent.id}`, { method: 'POST' });
+      const data = await res.json();
+      if (data && data.ok) {
+        showToast(`'${data.label}' 프로그램을 예외 허용 목록에 등록했습니다.`);
+        closeNetSecEventModal();
+        fetchNetSecEventsNow(false);
+      } else {
+        showToast(data?.error || '예외 등록에 실패했습니다.');
+      }
+    } catch (e) {
+      showToast('예외 등록 요청에 실패했습니다.');
+    }
+  }
+
+  async function removeNetSecWhitelist(key, label) {
+    if (!confirm(`'${label}' 프로그램의 예외 허용을 해제할까요?`)) return;
+    try {
+      const res = await apiFetch(`/api/netsec_whitelist_del?key=${encodeURIComponent(key)}`, { method: 'POST' });
+      const data = await res.json();
+      if (data && data.ok) {
+        showToast(`'${label}' 예외 허용을 해제했습니다.`);
+        fetchNetSecEventsNow(false);
+      } else {
+        showToast(data?.error || '예외 해제에 실패했습니다.');
+      }
+    } catch (e) {
+      showToast('예외 해제 요청에 실패했습니다.');
+    }
+  }
+
+  async function blockCurrentNetSecEventApp() {
+    if (!selectedNetSecEvent) return;
+    const label = selectedNetSecEvent.proc_name || selectedNetSecEvent.exe_path;
+    if (!confirm(`[Windows 방화벽] '${label}' 프로그램의 모든 외부 통신을 차단할까요?`)) return;
+    try {
+      const res = await apiFetch(`/api/fw_block_event_app?id=${selectedNetSecEvent.id}`, { method: 'POST' });
+      const data = await res.json();
+      if (data && data.ok) {
+        showToast(data.uac ? `UAC 승인 후 '${data.label}' 방화벽 차단이 적용됩니다.` : `방화벽에서 '${data.label}' 외부 통신을 차단했습니다.`);
+        closeNetSecEventModal();
+        fetchNetSecEventsNow(false);
+      } else {
+        showToast(data?.error || '방화벽 앱 차단에 실패했습니다.');
+      }
+    } catch (e) {
+      showToast('방화벽 앱 차단 요청 중 오류가 발생했습니다.');
+    }
+  }
+
+  async function blockCurrentNetSecEventIp() {
+    if (!selectedNetSecEvent) return;
+    const ip = extractIpv4FromRemote(selectedNetSecEvent.remote);
+    if (!ip) return;
+    await blockIpWithFirewall(ip);
+    closeNetSecEventModal();
   }
 
   async function blockIpWithFirewall(ip) {
