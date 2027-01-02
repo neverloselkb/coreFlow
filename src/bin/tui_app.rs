@@ -12666,13 +12666,10 @@ const INDEX_HTML: &str = r#"<!DOCTYPE html>
             <span style="color: var(--text-muted);" id="strip-disk-summary">
               드라이브 스캔 중...
             </span>
-            <span id="strip-netsec-wrap" onclick="event.stopPropagation(); openSecurityFromMiniHud();" style="display: inline-flex; align-items: center; gap: 5px; font-weight: 700; color: var(--green); cursor: pointer;" title="클릭하여 네트워크 보안 · 위협 DB 화면 열기">
-              <span id="strip-netsec-val">보안 안전 · 방화벽 ON</span>
-            </span>
           </div>
-          <span class="badge" style="color: var(--text-secondary);">네트워크 · 보안 상세 →</span>
+          <span class="badge" style="color: var(--text-secondary);">네트워크 · 디스크 상세 →</span>
         </div>
-        <div class="strip-grid-view" style="display: none; grid-template-columns: repeat(6, minmax(0, 1fr)); gap: 8px;">
+        <div class="strip-grid-view" style="display: none; grid-template-columns: repeat(5, minmax(0, 1fr)); gap: 8px;">
           <div class="num-cell">
             <span class="num-lbl">다운로드</span>
             <span class="num-val" id="strip-grid-down">0.00 MB/s</span>
@@ -12698,10 +12695,52 @@ const INDEX_HTML: &str = r#"<!DOCTYPE html>
             <span class="num-val" id="strip-grid-drives" style="font-size: 11px;">스캔 중...</span>
             <span class="num-sub" id="strip-grid-drives-sub">여유 공간</span>
           </div>
-          <div class="num-cell" onclick="event.stopPropagation(); openSecurityFromMiniHud();" style="cursor: pointer;" title="클릭하여 네트워크 보안 · 위협 DB 화면 열기">
-            <span class="num-lbl">보안 · 방화벽</span>
+        </div>
+      </section>
+
+      <!-- 통합 대시보드 전용: 실시간 보안 모니터링 요약 바 -->
+      <section class="card" id="sec-security-strip" onclick="openSecurityFromMiniHud()" style="padding: 11px 20px; flex-shrink: 0; cursor: pointer;" title="보안 모니터링 상세 화면 열기">
+        <div class="strip-chart-view" style="display: flex; align-items: center; justify-content: space-between; flex-wrap: wrap; gap: 12px;">
+          <div style="display: flex; align-items: center; gap: 16px; flex-wrap: wrap; min-width: 0; font-family: var(--font-mono); font-size: 12px; font-variant-numeric: tabular-nums;">
+            <span id="strip-netsec-wrap" style="display: inline-flex; align-items: center; gap: 6px; font-weight: 700; color: var(--green);">
+              <span style="color: var(--text-muted); font-family: var(--font-sans); font-weight: 500;">보안 상태</span>
+              <span id="strip-netsec-val">안전</span>
+            </span>
+            <span style="color: var(--text-normal); display: inline-flex; align-items: center; gap: 6px;">
+              <span style="color: var(--text-muted); font-family: var(--font-sans);">Windows 방화벽</span>
+              <span id="strip-sec-fw" style="color: var(--green); font-weight: 700;">ON</span>
+            </span>
+            <span style="color: var(--text-normal); display: inline-flex; align-items: center; gap: 6px;">
+              <span style="color: var(--text-muted); font-family: var(--font-sans);">방화벽 차단</span>
+              <span id="strip-sec-rules">0개</span>
+            </span>
+            <span style="color: var(--text-secondary); display: inline-flex; align-items: center; gap: 6px;">
+              <span style="color: var(--text-muted); font-family: var(--font-sans);">악성 IP 감시 DB</span>
+              <span id="strip-sec-threat">점검 중</span>
+            </span>
+          </div>
+          <span class="badge" style="color: var(--text-secondary);">보안 모니터링 상세 →</span>
+        </div>
+        <div class="strip-grid-view" style="display: none; grid-template-columns: repeat(4, minmax(0, 1fr)); gap: 8px;">
+          <div class="num-cell">
+            <span class="num-lbl">보안 상태</span>
             <span class="num-val" id="strip-grid-sec" style="color: var(--green);">안전</span>
-            <span class="num-sub" id="strip-grid-sec-sub">방화벽 ON · 차단 0</span>
+            <span class="num-sub" id="strip-grid-sec-sub">이상 징후 없음</span>
+          </div>
+          <div class="num-cell">
+            <span class="num-lbl">Windows 방화벽</span>
+            <span class="num-val" id="strip-grid-fw" style="color: var(--green);">ON</span>
+            <span class="num-sub">공용 · 개인 프로필</span>
+          </div>
+          <div class="num-cell">
+            <span class="num-lbl">방화벽 차단 규칙</span>
+            <span class="num-val" id="strip-grid-rules">0개</span>
+            <span class="num-sub">아웃바운드 차단</span>
+          </div>
+          <div class="num-cell">
+            <span class="num-lbl">악성 IP 감시 DB</span>
+            <span class="num-val" id="strip-grid-threat" style="font-size: 12px;">0개</span>
+            <span class="num-sub" id="strip-grid-threat-sub">Feodo + Emerging</span>
           </div>
         </div>
       </section>
@@ -14330,6 +14369,7 @@ const INDEX_HTML: &str = r#"<!DOCTYPE html>
     const isGrid = (currentDashboardViewMode === 'grid');
     const secMetrics = document.getElementById('sec-metrics');
     const secStrip = document.getElementById('sec-netdisk-strip');
+    const secSecStrip = document.getElementById('sec-security-strip');
     const detailOverlay = document.getElementById('detail-overlay');
     const btnIcon = document.getElementById('btn-view-mode-icon');
     const btnText = document.getElementById('btn-view-mode-text');
@@ -14340,6 +14380,7 @@ const INDEX_HTML: &str = r#"<!DOCTYPE html>
 
     if (secMetrics) secMetrics.classList.toggle('view-mode-grid', isGrid);
     if (secStrip) secStrip.classList.toggle('view-mode-grid', isGrid);
+    if (secSecStrip) secSecStrip.classList.toggle('view-mode-grid', isGrid);
     if (detailOverlay) detailOverlay.classList.toggle('view-mode-grid', isGrid);
 
     // 대시보드 상단 툴바 버튼 상태 갱신
@@ -15021,6 +15062,7 @@ const INDEX_HTML: &str = r#"<!DOCTYPE html>
 
     const secMetrics = document.getElementById('sec-metrics');
     const secNetdiskStrip = document.getElementById('sec-netdisk-strip');
+    const secSecurityStrip = document.getElementById('sec-security-strip');
     const secCores = document.getElementById('sec-cores');
     const secBottom = document.getElementById('sec-bottom');
     const secGamelog = document.getElementById('sec-gamelog');
@@ -15038,6 +15080,7 @@ const INDEX_HTML: &str = r#"<!DOCTYPE html>
       document.getElementById('top-desc').textContent = 'CPU · GPU · 네트워크 · 게임 FPS 실시간 계측';
       secMetrics.classList.remove('hidden');
       if (secNetdiskStrip) secNetdiskStrip.classList.remove('hidden');
+      if (secSecurityStrip) secSecurityStrip.classList.remove('hidden');
       secCores.classList.add('hidden');
       secBottom.classList.remove('hidden');
       secGamelog.classList.add('hidden');
@@ -15057,6 +15100,7 @@ const INDEX_HTML: &str = r#"<!DOCTYPE html>
         if (el) el.classList.remove('hidden');
       });
       if (secNetdiskStrip) secNetdiskStrip.classList.add('hidden');
+      if (secSecurityStrip) secSecurityStrip.classList.add('hidden');
       secCores.classList.remove('hidden');
       secBottom.classList.remove('hidden');
       secGamelog.classList.add('hidden');
@@ -15070,6 +15114,7 @@ const INDEX_HTML: &str = r#"<!DOCTYPE html>
       document.getElementById('top-desc').textContent = '다운로드/업로드 속도 · Ping/Jitter · 드라이브 용량 및 I/O';
       secMetrics.classList.add('hidden');
       if (secNetdiskStrip) secNetdiskStrip.classList.add('hidden');
+      if (secSecurityStrip) secSecurityStrip.classList.add('hidden');
       secCores.classList.add('hidden');
       secBottom.classList.add('hidden');
       secGamelog.classList.add('hidden');
@@ -15081,6 +15126,7 @@ const INDEX_HTML: &str = r#"<!DOCTYPE html>
       document.getElementById('top-desc').textContent = '실시간 TCP/UDP 연결 · 디지털 서명 검증 · Windows 방화벽 · 위협 DB 진단';
       secMetrics.classList.add('hidden');
       if (secNetdiskStrip) secNetdiskStrip.classList.add('hidden');
+      if (secSecurityStrip) secSecurityStrip.classList.add('hidden');
       secCores.classList.add('hidden');
       secBottom.classList.add('hidden');
       secGamelog.classList.add('hidden');
@@ -15092,6 +15138,7 @@ const INDEX_HTML: &str = r#"<!DOCTYPE html>
       document.getElementById('top-desc').textContent = '게임별 실행 시간 기록 및 최근 플레이 통계';
       secMetrics.classList.add('hidden');
       if (secNetdiskStrip) secNetdiskStrip.classList.add('hidden');
+      if (secSecurityStrip) secSecurityStrip.classList.add('hidden');
       secCores.classList.add('hidden');
       secBottom.classList.add('hidden');
       secGamelog.classList.remove('hidden');
@@ -15103,6 +15150,7 @@ const INDEX_HTML: &str = r#"<!DOCTYPE html>
       document.getElementById('top-desc').textContent = '집중 타이머 및 할 일 체크리스트';
       secMetrics.classList.add('hidden');
       if (secNetdiskStrip) secNetdiskStrip.classList.add('hidden');
+      if (secSecurityStrip) secSecurityStrip.classList.add('hidden');
       secCores.classList.add('hidden');
       secBottom.classList.remove('hidden');
       secGamelog.classList.add('hidden');
@@ -15728,11 +15776,19 @@ const INDEX_HTML: &str = r#"<!DOCTYPE html>
     const threatStale = alertObj.threat_db_stale === true;
     updateNetSecUnreadBadges(unread);
 
-    // 1. 통합 대시보드 요약 바 (차트형 + 그리드형) 갱신
+    // 1. 통합 대시보드 전용 보안 모니터링 요약 바 (차트형 + 그리드형) 갱신
     const stripWrap = document.getElementById('strip-netsec-wrap');
     const stripVal = document.getElementById('strip-netsec-val');
+    const stripFw = document.getElementById('strip-sec-fw');
+    const stripRules = document.getElementById('strip-sec-rules');
+    const stripThreat = document.getElementById('strip-sec-threat');
     const gridSec = document.getElementById('strip-grid-sec');
     const gridSecSub = document.getElementById('strip-grid-sec-sub');
+    const gridFw = document.getElementById('strip-grid-fw');
+    const gridRules = document.getElementById('strip-grid-rules');
+    const gridThreat = document.getElementById('strip-grid-threat');
+    const gridThreatSub = document.getElementById('strip-grid-threat-sub');
+
     let statusText = '안전';
     let mhStatusText = '안전';
     let statusColor = 'var(--green)';
@@ -15750,25 +15806,38 @@ const INDEX_HTML: &str = r#"<!DOCTYPE html>
       statusColor = 'var(--yellow)';
     }
     if (stripWrap) stripWrap.style.color = statusColor;
-    if (stripVal) {
-      if (!fwEnabled) {
-        stripVal.textContent = '보안 경고 · 방화벽 OFF (클릭 점검)';
-      } else if (unread > 0) {
-        stripVal.textContent = `보안 알림 ${unread}건 · 방화벽 ON${fwRules > 0 ? ` · 차단 ${fwRules}` : ''}`;
-      } else if (threatStale) {
-        stripVal.textContent = `방화벽 ON · 위협 DB ${threatDb === 0 ? '동기화 필요' : '갱신 필요'} (클릭)`;
-      } else {
-        stripVal.textContent = `보안 안전 · 방화벽 ON${fwRules > 0 ? ` · 차단 ${fwRules}` : ''}`;
-      }
+    if (stripVal) stripVal.textContent = statusText;
+    if (stripFw) {
+      stripFw.textContent = fwEnabled ? 'ON' : 'OFF';
+      stripFw.style.color = fwEnabled ? 'var(--green)' : 'var(--red)';
+    }
+    if (stripRules) stripRules.textContent = `${fmtNum(fwRules)}개`;
+    if (stripThreat) {
+      stripThreat.textContent = threatStale
+        ? (threatDb === 0 ? '동기화 필요 (클릭)' : `${fmtNum(threatDb)}개 · 24h 경과(갱신)`)
+        : `${fmtNum(threatDb)}개 감시 중`;
+      stripThreat.style.color = threatStale ? 'var(--yellow)' : '';
     }
     if (gridSec) {
       gridSec.textContent = statusText;
       gridSec.style.color = statusColor;
     }
     if (gridSecSub) {
-      gridSecSub.textContent = threatStale && fwEnabled && unread === 0
-        ? `위협 DB ${threatDb === 0 ? '동기화' : '업데이트'} 클릭`
-        : `방화벽 ${fwEnabled ? 'ON' : 'OFF'} · 차단 ${fwRules}`;
+      gridSecSub.textContent = !fwEnabled
+        ? '방화벽 확인 필요'
+        : (unread > 0 ? `새 보안 알림 ${unread}건` : (threatStale ? '위협 DB 업데이트 권장' : '이상 징후 없음'));
+    }
+    if (gridFw) {
+      gridFw.textContent = fwEnabled ? 'ON' : 'OFF';
+      gridFw.style.color = fwEnabled ? 'var(--green)' : 'var(--red)';
+    }
+    if (gridRules) gridRules.textContent = `${fmtNum(fwRules)}개`;
+    if (gridThreat) {
+      gridThreat.textContent = threatDb > 0 ? `${fmtNum(threatDb)}개` : '미동기화';
+      gridThreat.style.color = threatStale ? 'var(--yellow)' : 'var(--text-normal)';
+    }
+    if (gridThreatSub) {
+      gridThreatSub.textContent = threatStale ? '클릭하여 동기화' : 'Feodo + Emerging';
     }
 
     // 2. 미니 HUD 보안 · 방화벽 타일 갱신
