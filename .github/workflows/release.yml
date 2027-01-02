@@ -258,5 +258,5 @@ jobs:
         uses: vedantmgoyal9/winget-releaser@main
         with:
           identifier: neverloselkb.CoreFlow
-          installers-regex: 'CoreFlow_Setup\.exe$'
+          installers-regex: 'CoreFlow-Windows-Portable\.zip$'
           token: ${{ secrets.WINGET_TOKEN }}
