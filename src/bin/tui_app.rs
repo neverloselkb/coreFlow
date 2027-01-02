@@ -12151,6 +12151,11 @@ const INDEX_HTML: &str = r#"<!DOCTYPE html>
         <path d="M3 5v14c0 1.66 4 3 9 3s9-1.34 9-3V5"></path>
       </svg>
     </div>
+    <div class="server-icon" onclick="switchTab('security')" id="rail-security" title="실시간 보안 모니터링 (TCP/UDP · 방화벽 · 위협 DB · PC 보안 진단)">
+      <svg width="22" height="22" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+        <path d="M12 22s8-4 8-10V5l-8-3-8 3v7c0 6 8 10 8 10z"></path>
+      </svg>
+    </div>
     <div class="server-icon" onclick="switchTab('gamelog')" id="rail-gamelog" title="게임 플레이 기록 & 최근 플레이 통계">
       <svg width="22" height="22" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
         <line x1="6" y1="12" x2="10" y2="12"></line>
@@ -12244,7 +12249,13 @@ const INDEX_HTML: &str = r#"<!DOCTYPE html>
           <path d="M3 5v14c0 1.66 4 3 9 3s9-1.34 9-3V5"></path>
         </svg>
         <span>네트워크 · 디스크</span>
-        <span class="ns-pill ns-pill-high hidden" id="chan-netdisk-alert-badge" style="margin-left:auto; padding:1px 6px; font-size:10px;">0</span>
+      </div>
+      <div class="channel-item" id="chan-security" onclick="switchTab('security')">
+        <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-linecap="round" stroke-linejoin="round">
+          <path d="M12 22s8-4 8-10V5l-8-3-8 3v7c0 6 8 10 8 10z"></path>
+        </svg>
+        <span>보안 모니터링</span>
+        <span class="ns-pill ns-pill-high hidden" id="chan-security-alert-badge" style="margin-left:auto; padding:1px 6px; font-size:10px;">0</span>
       </div>
       <div class="channel-item" id="chan-gamelog" onclick="switchTab('gamelog')">
         <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-linecap="round" stroke-linejoin="round">
@@ -12939,23 +12950,58 @@ const INDEX_HTML: &str = r#"<!DOCTYPE html>
           </div>
         </div>
 
-        <!-- 하단 뷰 전환 바: 네트워크 보안 모니터 / 연결 이력 · 방화벽 / 드라이브 · 디스크 I/O -->
+        <!-- 하단 2열: 좌측 로컬 드라이브 용량 보드 / 우측 디스크 I/O 상위 프로세스 & 네트워크 인터페이스 -->
+        <div class="grid-main" id="nd-panel-disk" style="grid-template-columns: minmax(0, 1.05fr) minmax(0, 1.2fr);">
+          <!-- 좌측: 드라이브별 용량 및 상태 -->
+          <div class="card" style="min-height: 0; height: 100%;">
+            <div class="card-header">
+              <div class="card-title">로컬 드라이브 용량</div>
+              <span class="badge" id="nd-total-storage-badge">계산 중...</span>
+            </div>
+            <div class="rank-list" id="nd-drives-list"></div>
+          </div>
+
+          <!-- 우측: 실시간 디스크 I/O 상위 프로세스 & 네트워크 어댑터 상세 -->
+          <div class="card" style="min-height: 0; height: 100%;">
+            <div class="card-header">
+              <div class="card-title">디스크 I/O 상위 프로세스 및 어댑터</div>
+              <span class="badge">실시간 추적</span>
+            </div>
+            <div id="nd-ifaces-summary" style="display: flex; flex-wrap: wrap; gap: 6px; flex-shrink: 0;"></div>
+            <div class="table-wrap">
+              <table>
+                <thead>
+                  <tr>
+                    <th style="cursor:default">PID</th>
+                    <th style="cursor:default">프로세스 이름</th>
+                    <th style="cursor:default">읽기 (MB/s)</th>
+                    <th style="cursor:default">쓰기 (MB/s)</th>
+                    <th style="cursor:default">CPU / RAM</th>
+                  </tr>
+                </thead>
+                <tbody id="nd-disk-procs-tbody"></tbody>
+              </table>
+            </div>
+          </div>
+        </div>
+      </section>
+
+      <!-- 독립 보안 모니터링 전용 페이지 (실시간 연결 감시 · 방화벽/예외 · PC 보안 진단 · 위협 DB) -->
+      <section class="gamelog-view hidden" id="sec-security">
+        <!-- 상단 서브탭 바 & 실시간 보안 요약 배지 -->
         <div class="nd-subtab-bar">
           <div class="nd-subtab-group">
             <button class="nd-subtab-btn active" id="nd-subtab-security" onclick="switchNetDiskSubTab('security')">
-              <span>네트워크 보안 모니터</span>
+              <span>실시간 연결 감시</span>
               <span class="ns-pill ns-pill-safe" id="nd-subtab-sec-badge">점검 중</span>
             </button>
             <button class="nd-subtab-btn" id="nd-subtab-events" onclick="switchNetDiskSubTab('events')">
-              <span>연결 이력 · 방화벽</span>
+              <span>연결 이력 · 방화벽 · 예외</span>
               <span class="ns-pill ns-pill-muted" id="nd-subtab-ev-badge">0</span>
             </button>
             <button class="nd-subtab-btn" id="nd-subtab-posture" onclick="switchNetDiskSubTab('posture')">
               <span>PC 보안 진단 · 위협 DB</span>
               <span class="ns-pill ns-pill-muted" id="nd-subtab-pos-badge">점검</span>
-            </button>
-            <button class="nd-subtab-btn" id="nd-subtab-disk" onclick="switchNetDiskSubTab('disk')">
-              <span>로컬 드라이브 · 디스크 I/O</span>
             </button>
           </div>
           <div id="ns-summary-pills" style="display: flex; align-items: center; gap: 6px; flex-wrap: wrap;">
@@ -12966,7 +13012,7 @@ const INDEX_HTML: &str = r#"<!DOCTYPE html>
           </div>
         </div>
 
-        <!-- 하단 뷰 A: 실시간 네트워크 보안 모니터 (TCP/UDP 연결 · 서명 검증 · 위험 탐지) -->
+        <!-- 뷰 A: 실시간 네트워크 보안 모니터 (TCP/UDP 연결 · 서명 검증 · 위험 탐지) -->
         <div class="card" id="nd-panel-security" style="flex: 1 1 0; min-height: 0;">
           <div class="ns-filter-bar">
             <div class="ns-filter-pills">
@@ -12977,7 +13023,7 @@ const INDEX_HTML: &str = r#"<!DOCTYPE html>
               <button class="ns-filter-btn" id="ns-flt-unsigned" onclick="setNetSecFilter('unsigned')">미서명</button>
             </div>
             <div style="display: flex; align-items: center; gap: 8px;">
-              <input type="text" id="ns-search-input" class="input" placeholder="프로세스명, IP, 포트 검색..." oninput="renderNetSecTable()" style="width: 220px; padding: 5px 10px; font-size: 12px;">
+              <input type="text" id="ns-search-input" class="input" placeholder="프로세스명, IP, 도메인, 포트 검색..." oninput="renderNetSecTable()" style="width: 240px; padding: 5px 10px; font-size: 12px;">
               <button class="btn secondary" onclick="fetchNetSecNow(true)" style="padding: 5px 11px; font-size: 12px;">새로고침</button>
             </div>
           </div>
@@ -12990,7 +13036,7 @@ const INDEX_HTML: &str = r#"<!DOCTYPE html>
                   <th style="cursor:default; width: 78px;">서명</th>
                   <th style="cursor:default; width: 108px;">프로토콜 · 상태</th>
                   <th style="cursor:default; width: 142px;">로컬 주소</th>
-                  <th style="cursor:default; width: 148px;">원격 주소</th>
+                  <th style="cursor:default; width: 168px;">원격 주소 · 도메인</th>
                   <th style="cursor:default; width: 276px;">즉각 대응 · 방화벽</th>
                 </tr>
               </thead>
@@ -13001,7 +13047,7 @@ const INDEX_HTML: &str = r#"<!DOCTYPE html>
           </div>
         </div>
 
-        <!-- 하단 뷰 B: 2단계 연결 이력 타임라인 & Windows 방화벽 차단 규칙 / 예외 허용 관리 -->
+        <!-- 뷰 B: 연결 이력 타임라인 & Windows 방화벽 차단 규칙 / 예외 허용 관리 -->
         <div class="grid-main hidden" id="nd-panel-events" style="grid-template-columns: minmax(0, 0.92fr) minmax(0, 1.45fr);">
           <!-- 좌측: 상단 방화벽 차단 규칙 + 하단 보안 예외 허용 목록 -->
           <div style="display:flex; flex-direction:column; gap:12px; min-height:0; height:100%;">
@@ -13083,7 +13129,7 @@ const INDEX_HTML: &str = r#"<!DOCTYPE html>
           </div>
         </div>
 
-        <!-- 하단 뷰 C: 3단계 PC 보안 상태 점검 (방화벽 · Defender · hosts 변조 · 미서명 시작 프로그램 · C2 위협 DB) -->
+        <!-- 뷰 C: PC 보안 상태 점검 (방화벽 · Defender · hosts 변조 · 미서명 시작 프로그램 · C2 위협 DB) -->
         <div class="hidden" id="nd-panel-posture" style="display:flex; flex-direction:column; gap:14px; flex:1 1 0; min-height:0;">
           <div class="grid-4" style="flex-shrink:0;">
             <div class="card">
@@ -13122,7 +13168,7 @@ const INDEX_HTML: &str = r#"<!DOCTYPE html>
                 <div style="font-size:13px; font-weight:700; color:var(--text-normal);" id="pos-threat-summary">0개 IP 로드됨</div>
                 <button class="btn" id="btn-sync-threats" onclick="syncThreatFeedAction()" style="padding:4px 10px; font-size:11px;">위협 DB 동기화</button>
               </div>
-              <div style="font-size:11px; color:var(--text-muted);" id="pos-threat-detail">abuse.ch Feodo Tracker (로컬 대조)</div>
+              <div style="font-size:11px; color:var(--text-muted);" id="pos-threat-detail">Feodo + Emerging Threats (로컬 대조)</div>
             </div>
           </div>
 
@@ -13160,41 +13206,6 @@ const INDEX_HTML: &str = r#"<!DOCTYPE html>
               <div id="pos-hosts-list" style="display:flex; flex-direction:column; gap:6px; overflow-y:auto; flex:1 1 0; min-height:0; font-size:12px; color:var(--text-secondary);">
                 <div style="text-align:center; padding:24px; color:var(--text-muted);">hosts 파일 점검 중...</div>
               </div>
-            </div>
-          </div>
-        </div>
-
-        <!-- 하단 뷰 D: 좌측 로컬 드라이브 용량 보드 / 우측 디스크 I/O 상위 프로세스 & 네트워크 인터페이스 -->
-        <div class="grid-main hidden" id="nd-panel-disk" style="grid-template-columns: minmax(0, 1.05fr) minmax(0, 1.2fr);">
-          <!-- 좌측: 드라이브별 용량 및 상태 -->
-          <div class="card" style="min-height: 0; height: 100%;">
-            <div class="card-header">
-              <div class="card-title">로컬 드라이브 용량</div>
-              <span class="badge" id="nd-total-storage-badge">계산 중...</span>
-            </div>
-            <div class="rank-list" id="nd-drives-list"></div>
-          </div>
-
-          <!-- 우측: 실시간 디스크 I/O 상위 프로세스 & 네트워크 어댑터 상세 -->
-          <div class="card" style="min-height: 0; height: 100%;">
-            <div class="card-header">
-              <div class="card-title">디스크 I/O 상위 프로세스 및 어댑터</div>
-              <span class="badge">실시간 추적</span>
-            </div>
-            <div id="nd-ifaces-summary" style="display: flex; flex-wrap: wrap; gap: 6px; flex-shrink: 0;"></div>
-            <div class="table-wrap">
-              <table>
-                <thead>
-                  <tr>
-                    <th style="cursor:default">PID</th>
-                    <th style="cursor:default">프로세스 이름</th>
-                    <th style="cursor:default">읽기 (MB/s)</th>
-                    <th style="cursor:default">쓰기 (MB/s)</th>
-                    <th style="cursor:default">CPU / RAM</th>
-                  </tr>
-                </thead>
-                <tbody id="nd-disk-procs-tbody"></tbody>
-              </table>
             </div>
           </div>
         </div>
@@ -15001,7 +15012,7 @@ const INDEX_HTML: &str = r#"<!DOCTYPE html>
     closeAlertSettings();
     closeUiSettingsModal();
     closeHelpModal();
-    ['overview', 'system', 'netdisk', 'gamelog', 'productivity', 'analysis', 'alerts', 'uisettings', 'help'].forEach(t => {
+    ['overview', 'system', 'netdisk', 'security', 'gamelog', 'productivity', 'analysis', 'alerts', 'uisettings', 'help'].forEach(t => {
       const ch = document.getElementById('chan-' + t);
       const rl = document.getElementById('rail-' + t);
       if (ch) ch.classList.toggle('active', t === tab);
@@ -15014,10 +15025,11 @@ const INDEX_HTML: &str = r#"<!DOCTYPE html>
     const secBottom = document.getElementById('sec-bottom');
     const secGamelog = document.getElementById('sec-gamelog');
     const secNetdisk = document.getElementById('sec-netdisk');
+    const secSecurity = document.getElementById('sec-security');
     const cardProc = document.getElementById('card-processes');
     const cardProd = document.getElementById('card-productivity');
 
-    if (tab !== 'netdisk') {
+    if (tab !== 'security') {
       stopNetSecPolling();
     }
 
@@ -15030,6 +15042,7 @@ const INDEX_HTML: &str = r#"<!DOCTYPE html>
       secBottom.classList.remove('hidden');
       secGamelog.classList.add('hidden');
       if (secNetdisk) secNetdisk.classList.add('hidden');
+      if (secSecurity) secSecurity.classList.add('hidden');
       secBottom.style.gridTemplateColumns = 'minmax(0, 1.35fr) minmax(0, 1fr)';
       cardProc.classList.remove('hidden');
       cardProd.classList.remove('hidden');
@@ -15048,19 +15061,31 @@ const INDEX_HTML: &str = r#"<!DOCTYPE html>
       secBottom.classList.remove('hidden');
       secGamelog.classList.add('hidden');
       if (secNetdisk) secNetdisk.classList.add('hidden');
+      if (secSecurity) secSecurity.classList.add('hidden');
       secBottom.style.gridTemplateColumns = 'minmax(0, 1fr)';
       cardProc.classList.remove('hidden');
       cardProd.classList.add('hidden');
     } else if (tab === 'netdisk') {
-      document.getElementById('top-title').textContent = '네트워크 · 보안 · 디스크';
-      document.getElementById('top-desc').textContent = '실시간 속도 · Ping · TCP/UDP 보안 연결 및 서명 검증 · 디스크 I/O';
+      document.getElementById('top-title').textContent = '네트워크 · 디스크';
+      document.getElementById('top-desc').textContent = '다운로드/업로드 속도 · Ping/Jitter · 드라이브 용량 및 I/O';
       secMetrics.classList.add('hidden');
       if (secNetdiskStrip) secNetdiskStrip.classList.add('hidden');
       secCores.classList.add('hidden');
       secBottom.classList.add('hidden');
       secGamelog.classList.add('hidden');
       if (secNetdisk) secNetdisk.classList.remove('hidden');
+      if (secSecurity) secSecurity.classList.add('hidden');
       renderNetDiskDashboard();
+    } else if (tab === 'security') {
+      document.getElementById('top-title').textContent = '보안 모니터링';
+      document.getElementById('top-desc').textContent = '실시간 TCP/UDP 연결 · 디지털 서명 검증 · Windows 방화벽 · 위협 DB 진단';
+      secMetrics.classList.add('hidden');
+      if (secNetdiskStrip) secNetdiskStrip.classList.add('hidden');
+      secCores.classList.add('hidden');
+      secBottom.classList.add('hidden');
+      secGamelog.classList.add('hidden');
+      if (secNetdisk) secNetdisk.classList.add('hidden');
+      if (secSecurity) secSecurity.classList.remove('hidden');
       startNetSecPolling();
     } else if (tab === 'gamelog') {
       document.getElementById('top-title').textContent = '게임 플레이 기록';
@@ -15071,6 +15096,7 @@ const INDEX_HTML: &str = r#"<!DOCTYPE html>
       secBottom.classList.add('hidden');
       secGamelog.classList.remove('hidden');
       if (secNetdisk) secNetdisk.classList.add('hidden');
+      if (secSecurity) secSecurity.classList.add('hidden');
       renderGameLogDashboard();
     } else if (tab === 'productivity') {
       document.getElementById('top-title').textContent = '집중 타이머 · 할 일';
@@ -15081,6 +15107,7 @@ const INDEX_HTML: &str = r#"<!DOCTYPE html>
       secBottom.classList.remove('hidden');
       secGamelog.classList.add('hidden');
       if (secNetdisk) secNetdisk.classList.add('hidden');
+      if (secSecurity) secSecurity.classList.add('hidden');
       secBottom.style.gridTemplateColumns = 'minmax(0, 1fr)';
       cardProc.classList.add('hidden');
       cardProd.classList.remove('hidden');
@@ -15333,26 +15360,22 @@ const INDEX_HTML: &str = r#"<!DOCTYPE html>
   let lastSeenNetSecAlertSeq = -1;
 
   function switchNetDiskSubTab(sub) {
-    activeNetDiskSubTab = (sub === 'disk' || sub === 'events' || sub === 'posture') ? sub : 'security';
+    activeNetDiskSubTab = (sub === 'events' || sub === 'posture') ? sub : 'security';
     const btnSec = document.getElementById('nd-subtab-security');
     const btnEv = document.getElementById('nd-subtab-events');
     const btnPos = document.getElementById('nd-subtab-posture');
-    const btnDisk = document.getElementById('nd-subtab-disk');
     const panelSec = document.getElementById('nd-panel-security');
     const panelEv = document.getElementById('nd-panel-events');
     const panelPos = document.getElementById('nd-panel-posture');
-    const panelDisk = document.getElementById('nd-panel-disk');
     if (btnSec) btnSec.classList.toggle('active', activeNetDiskSubTab === 'security');
     if (btnEv) btnEv.classList.toggle('active', activeNetDiskSubTab === 'events');
     if (btnPos) btnPos.classList.toggle('active', activeNetDiskSubTab === 'posture');
-    if (btnDisk) btnDisk.classList.toggle('active', activeNetDiskSubTab === 'disk');
     if (panelSec) panelSec.classList.toggle('hidden', activeNetDiskSubTab !== 'security');
     if (panelEv) panelEv.classList.toggle('hidden', activeNetDiskSubTab !== 'events');
     if (panelPos) {
       panelPos.classList.toggle('hidden', activeNetDiskSubTab !== 'posture');
       panelPos.style.display = activeNetDiskSubTab === 'posture' ? 'flex' : 'none';
     }
-    if (panelDisk) panelDisk.classList.toggle('hidden', activeNetDiskSubTab !== 'disk');
     if (activeNetDiskSubTab === 'security') {
       fetchNetSecNow(false);
     } else if (activeNetDiskSubTab === 'events') {
@@ -15388,7 +15411,7 @@ const INDEX_HTML: &str = r#"<!DOCTYPE html>
     fetchSecurityPostureNow(false);
     if (!netSecPollTimer) {
       netSecPollTimer = setInterval(() => {
-        if (activeMainTab === 'netdisk') {
+        if (activeMainTab === 'security') {
           if (activeNetDiskSubTab === 'security') {
             fetchNetSecNow(false);
           } else if (activeNetDiskSubTab === 'events') {
@@ -15663,7 +15686,7 @@ const INDEX_HTML: &str = r#"<!DOCTYPE html>
   }
 
   function updateNetSecUnreadBadges(unread) {
-    const sideBadge = document.getElementById('chan-netdisk-alert-badge');
+    const sideBadge = document.getElementById('chan-security-alert-badge');
     const subBadge = document.getElementById('nd-subtab-ev-badge');
     const cnt = Number(unread || 0);
     if (sideBadge) {
@@ -15691,7 +15714,7 @@ const INDEX_HTML: &str = r#"<!DOCTYPE html>
     if (isMiniHud) {
       toggleMiniHud();
     }
-    switchTab('netdisk');
+    switchTab('security');
     switchNetDiskSubTab(hasUnread ? 'events' : (needsPosture ? 'posture' : 'security'));
   }
 
@@ -15782,7 +15805,7 @@ const INDEX_HTML: &str = r#"<!DOCTYPE html>
     if (seq > lastSeenNetSecAlertSeq && alertObj.msg) {
       lastSeenNetSecAlertSeq = seq;
       showToast(`🛡️ [보안 감지] ${alertObj.msg}`);
-      if (activeMainTab === 'netdisk' && activeNetDiskSubTab === 'events') {
+      if (activeMainTab === 'security' && activeNetDiskSubTab === 'events') {
         fetchNetSecEventsNow(false);
       }
     }
@@ -17899,7 +17922,7 @@ const INDEX_HTML: &str = r#"<!DOCTYPE html>
     renderAlertSettingsUI();
     const overlay = document.getElementById('alert-overlay');
     if (overlay) overlay.classList.remove('hidden');
-    ['overview', 'system', 'netdisk', 'gamelog', 'productivity', 'analysis', 'alerts', 'uisettings', 'help'].forEach(t => {
+    ['overview', 'system', 'netdisk', 'security', 'gamelog', 'productivity', 'analysis', 'alerts', 'uisettings', 'help'].forEach(t => {
       const ch = document.getElementById('chan-' + t);
       const rl = document.getElementById('rail-' + t);
       if (ch) ch.classList.toggle('active', t === 'alerts');
@@ -17911,7 +17934,7 @@ const INDEX_HTML: &str = r#"<!DOCTYPE html>
     const overlay = document.getElementById('alert-overlay');
     if (overlay && !overlay.classList.contains('hidden')) {
       overlay.classList.add('hidden');
-      ['overview', 'system', 'netdisk', 'gamelog', 'productivity', 'analysis', 'alerts', 'uisettings', 'help'].forEach(t => {
+      ['overview', 'system', 'netdisk', 'security', 'gamelog', 'productivity', 'analysis', 'alerts', 'uisettings', 'help'].forEach(t => {
         const ch = document.getElementById('chan-' + t);
         const rl = document.getElementById('rail-' + t);
         if (ch) ch.classList.toggle('active', t === activeMainTab);
@@ -18390,7 +18413,7 @@ const INDEX_HTML: &str = r#"<!DOCTYPE html>
     closeHelpModal();
     const overlay = document.getElementById('record-overlay');
     overlay.classList.remove('hidden');
-    ['overview', 'system', 'netdisk', 'gamelog', 'productivity', 'analysis', 'alerts', 'uisettings', 'help'].forEach(t => {
+    ['overview', 'system', 'netdisk', 'security', 'gamelog', 'productivity', 'analysis', 'alerts', 'uisettings', 'help'].forEach(t => {
       const ch = document.getElementById('chan-' + t);
       const rl = document.getElementById('rail-' + t);
       if (ch) ch.classList.toggle('active', t === 'analysis');
@@ -18402,7 +18425,7 @@ const INDEX_HTML: &str = r#"<!DOCTYPE html>
   function closeRecordAnalysis() {
     const overlay = document.getElementById('record-overlay');
     if (overlay) overlay.classList.add('hidden');
-    ['overview', 'system', 'netdisk', 'gamelog', 'productivity', 'analysis', 'alerts', 'uisettings', 'help'].forEach(t => {
+    ['overview', 'system', 'netdisk', 'security', 'gamelog', 'productivity', 'analysis', 'alerts', 'uisettings', 'help'].forEach(t => {
       const ch = document.getElementById('chan-' + t);
       const rl = document.getElementById('rail-' + t);
       if (ch) ch.classList.toggle('active', t === activeMainTab);
@@ -19265,7 +19288,7 @@ const INDEX_HTML: &str = r#"<!DOCTYPE html>
     closeUiSettingsModal();
     const overlay = document.getElementById('help-overlay');
     if (overlay) overlay.classList.remove('hidden');
-    ['overview', 'system', 'netdisk', 'gamelog', 'productivity', 'analysis', 'alerts', 'uisettings', 'help'].forEach(t => {
+    ['overview', 'system', 'netdisk', 'security', 'gamelog', 'productivity', 'analysis', 'alerts', 'uisettings', 'help'].forEach(t => {
       const ch = document.getElementById('chan-' + t);
       const rl = document.getElementById('rail-' + t);
       if (ch) ch.classList.toggle('active', t === 'help');
@@ -19277,7 +19300,7 @@ const INDEX_HTML: &str = r#"<!DOCTYPE html>
     const overlay = document.getElementById('help-overlay');
     if (overlay && !overlay.classList.contains('hidden')) {
       overlay.classList.add('hidden');
-      ['overview', 'system', 'netdisk', 'gamelog', 'productivity', 'analysis', 'alerts', 'uisettings', 'help'].forEach(t => {
+      ['overview', 'system', 'netdisk', 'security', 'gamelog', 'productivity', 'analysis', 'alerts', 'uisettings', 'help'].forEach(t => {
         const ch = document.getElementById('chan-' + t);
         const rl = document.getElementById('rail-' + t);
         if (ch) ch.classList.toggle('active', t === activeMainTab);
@@ -19757,7 +19780,7 @@ const INDEX_HTML: &str = r#"<!DOCTYPE html>
     applyUiPrefs(false);
     const overlay = document.getElementById('uisettings-overlay');
     if (overlay) overlay.classList.remove('hidden');
-    ['overview', 'system', 'netdisk', 'gamelog', 'productivity', 'analysis', 'alerts', 'uisettings', 'help'].forEach(t => {
+    ['overview', 'system', 'netdisk', 'security', 'gamelog', 'productivity', 'analysis', 'alerts', 'uisettings', 'help'].forEach(t => {
       const ch = document.getElementById('chan-' + t);
       const rl = document.getElementById('rail-' + t);
       if (ch) ch.classList.toggle('active', t === 'uisettings');
@@ -19769,7 +19792,7 @@ const INDEX_HTML: &str = r#"<!DOCTYPE html>
     const overlay = document.getElementById('uisettings-overlay');
     if (overlay && !overlay.classList.contains('hidden')) {
       overlay.classList.add('hidden');
-      ['overview', 'system', 'netdisk', 'gamelog', 'productivity', 'analysis', 'alerts', 'uisettings', 'help'].forEach(t => {
+      ['overview', 'system', 'netdisk', 'security', 'gamelog', 'productivity', 'analysis', 'alerts', 'uisettings', 'help'].forEach(t => {
         const ch = document.getElementById('chan-' + t);
         const rl = document.getElementById('rail-' + t);
         if (ch) ch.classList.toggle('active', t === activeMainTab);
